@@ -1,0 +1,161 @@
+# pi-remote-call
+
+A local Pi extension that exposes five typed tools for operating SSH-accessible Linux hosts. It uses local SSH exec channels and SFTP. **Nothing is installed on the remote machines**: no remote Pi, Node.js, npm package, MCP server, agent, or daemon.
+
+The extension adds `remote_*` tools. It never replaces Pi's local `bash`, `read`, `write`, or `edit` tools.
+
+## Requirements
+
+Local machine:
+
+- Pi 1.7.0 or a compatible newer release
+- Node.js 22.19+
+- OpenSSH-compatible `ssh` and `ssh-keygen` commands on `PATH`
+- Existing noninteractive SSH authentication and a verified `known_hosts` entry
+
+Remote machine:
+
+- `sshd`, Bash, and SFTP already enabled
+- Standard `hostname`, `id`, `uname`, `kill`, and `sleep` commands
+
+## Install
+
+```sh
+pi install /absolute/path/to/pi-remote-call
+```
+
+Create `~/.pi/agent/pi-remote-call.json`:
+
+```json
+{
+  "version": 1,
+  "hosts": ["server-a", "server-b"]
+}
+```
+
+Only aliases in `hosts[]` can be used. User, hostname, port, identity files, agent, `HostKeyAlias`, and known-hosts paths come from the existing OpenSSH configuration via `ssh -G <alias>`; secrets and connection fields are not duplicated into this file.
+
+Set `PI_REMOTE_CALL_CONFIG` to use a different local config path.
+
+Restart Pi after changing the allowlist. Connections are opened lazily and are not opened by `remote_hosts({action:"list"})`.
+
+## Tools
+
+Every execution tool requires `host`. There is no global current host, so calls to different hosts can be made independently in the same turn.
+
+### `remote_hosts`
+
+```json
+{"action":"list"}
+{"action":"status","host":"server-a"}
+{"action":"diagnose","host":"server-a"}
+```
+
+- `list`: list configured aliases and cached connection state.
+- `status`: inspect cached state without opening a connection.
+- `diagnose`: resolve SSH configuration, verify the host key, authenticate, initialize SFTP, and run a Bash probe.
+
+### `remote_bash`
+
+```json
+{
+  "host": "server-a",
+  "command": "pwd && uname -a",
+  "cwd": "~/work",
+  "timeout": 30
+}
+```
+
+`cwd` defaults to the remote user's home directory. `timeout` is in seconds. Output streaming, tail truncation, exit status, timeout handling, and result details use Pi's native bash implementation.
+
+### `remote_read`
+
+```json
+{
+  "host": "server-a",
+  "path": "notes/todo.md",
+  "offset": 1,
+  "limit": 200
+}
+```
+
+The example reads `~/notes/todo.md`. An optional `cwd` changes the base for relative paths. Absolute paths and `~/...` ignore `cwd`.
+
+Text pagination and head truncation use Pi's native read implementation. Supported images are read over SFTP and returned as native Pi image content.
+
+### `remote_write`
+
+```json
+{
+  "host": "server-a",
+  "path": "notes/todo.md",
+  "content": "new complete contents\n"
+}
+```
+
+Creates parent directories, then writes through a same-directory temporary SFTP file and rename. Existing permission bits are preserved where SFTP supports them. This is for new files or complete rewrites.
+
+### `remote_edit`
+
+```json
+{
+  "host": "server-a",
+  "path": "notes/todo.md",
+  "edits": [
+    {"oldText":"before","newText":"after"}
+  ]
+}
+```
+
+All replacements must exactly and uniquely match disjoint regions of the same original file. Empty, missing, duplicate, overlapping, and no-op edits fail before writing. BOM and existing LF/CRLF line endings are preserved. Results contain Pi-native `diff`, `patch`, and `firstChangedLine` details.
+
+## Command
+
+```text
+/remote-call
+/remote-call list
+/remote-call status server-a
+/remote-call disconnect server-a
+```
+
+Connections also close during Pi session shutdown. A later call reconnects on demand.
+
+## Failure behavior
+
+- Unknown or changed host keys fail. The extension never disables host-key checks or automatically trusts a new key.
+- Passwords, private-key passphrases, interactive 2FA, and keyboard-interactive authentication are not requested. Fix `ssh <alias>` so it works noninteractively first.
+- A failed command or write is not automatically replayed after reconnecting.
+- If a connection disappears before a command returns an exit status, the tool reports that its outcome is unknown.
+- There are deliberately no request queues, concurrency limits, file locks, or forced serial writes. Avoid conflicting parallel edits. Concurrent writes to one path can overwrite one another.
+
+## Limitations
+
+- Direct SSH aliases only. `ProxyJump` and `ProxyCommand` return an explicit unsupported-option error.
+- Standard `known_hosts` public keys are supported; CA-based `@cert-authority` trust is not implemented.
+- Remote targets are Linux/Bash systems, not Windows shells.
+- Remote paths use POSIX `/`. Backslashes in remote file names are not supported when Pi itself runs on Windows because Pi's native read parser processes them first.
+- No interactive terminal, port forwarding, remote Pi worker, or separate search tool. Use `remote_bash` with existing remote tools such as `rg` for search.
+- Atomic rename reduces partial-file writes but does not make a disconnected operation's outcome certain and does not prevent races.
+
+## Development
+
+```sh
+npm install
+npm run check
+```
+
+`npm run check` typechecks, builds, and runs unit/integration tests without opening SSH connections.
+
+Package layout:
+
+```text
+src/index.ts          extension entry and /remote-call command
+src/tools.ts          five typed tool registrations
+src/host-manager.ts   per-alias lazy connection reuse
+src/transport.ts      SSH authentication, host-key verification, Bash channels
+src/sftp.ts           SFTP streams, directories, atomic writes
+src/file-tools.ts     remote POSIX paths, exact edits, native result details
+src/config.ts         allowlist-only configuration
+```
+
+MIT

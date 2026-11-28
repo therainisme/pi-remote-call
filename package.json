@@ -1,0 +1,51 @@
+{
+  "name": "pi-remote-call",
+  "version": "0.1.0",
+  "description": "Call shell and file tools on SSH hosts from one local Pi, with zero remote installation.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/therainisme/pi-remote-call.git"
+  },
+  "homepage": "https://github.com/therainisme/pi-remote-call#readme",
+  "bugs": {
+    "url": "https://github.com/therainisme/pi-remote-call/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "ssh",
+    "remote"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "changelogPath": ""
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "diff": "^8.0.4",
+    "ssh2": "^1.16.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "@types/ssh2": "^1.15.5",
+    "typebox": "1.3.27",
+    "typescript": "^5.9.3"
+  }
+}

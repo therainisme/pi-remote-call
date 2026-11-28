@@ -1,0 +1,83 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import type { EffectiveSshConfig } from "./ssh-config.ts";
+import { RemoteCallError } from "./errors.ts";
+
+export interface KnownHostEntry {
+	key: string;
+	revoked: boolean;
+}
+
+export function parseKnownHosts(output: string): KnownHostEntry[] {
+	const entries: KnownHostEntry[] = [];
+	for (const rawLine of output.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line || line.startsWith("#")) continue;
+		const revoked = line.startsWith("@revoked ");
+		if (line.startsWith("@") && !revoked) continue;
+		const fields = line.split(/\s+/);
+		for (let i = 0; i < fields.length - 1; i++) {
+			if (/^(?:ssh|ecdsa|sk)-/.test(fields[i]) && /^[A-Za-z0-9+/]+={0,3}$/.test(fields[i + 1])) {
+				entries.push({ key: fields[i + 1], revoked });
+				break;
+			}
+		}
+	}
+	return entries;
+}
+
+async function lookupKnownHosts(target: string, file: string): Promise<KnownHostEntry[]> {
+	if (!existsSync(file)) return [];
+	return new Promise((resolve, reject) => {
+		execFile("ssh-keygen", ["-F", target, "-f", file], { timeout: 10_000, windowsHide: true }, (error, stdout) => {
+			if (error && (error as NodeJS.ErrnoException).code !== "1") {
+				// A missing known_hosts file is equivalent to no matching entries.
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return resolve([]);
+				return reject(error);
+			}
+			resolve(parseKnownHosts(stdout));
+		});
+	});
+}
+
+export async function loadKnownHostEntries(config: EffectiveSshConfig): Promise<KnownHostEntry[]> {
+	const host = config.hostKeyAlias ?? config.host;
+	const targets = config.hostKeyAlias ? [host] : config.port === 22 ? [host] : [`[${host}]:${config.port}`];
+	const entries: KnownHostEntry[] = [];
+	for (const file of config.knownHostsFiles) {
+		for (const target of targets) {
+			try {
+				entries.push(...(await lookupKnownHosts(target, file)));
+			} catch (error) {
+				throw new RemoteCallError(
+					"E_HOST_KEY_UNKNOWN",
+					`Cannot inspect known_hosts for ${config.alias}`,
+					`Verify the host once with: ssh ${config.alias}`,
+					{ cause: error },
+				);
+			}
+		}
+	}
+	return [...new Map(entries.map((entry) => [`${entry.revoked}:${entry.key}`, entry])).values()];
+}
+
+export function verifyKnownHostKey(config: EffectiveSshConfig, entries: KnownHostEntry[], key: Buffer): void {
+	const encoded = key.toString("base64");
+	const matches = entries.filter((entry) => entry.key === encoded);
+	if (matches.some((entry) => entry.revoked)) {
+		throw new RemoteCallError("E_HOST_KEY_CHANGED", `The host key for ${config.alias} is revoked`);
+	}
+	if (matches.length > 0) return;
+	if (entries.length > 0) {
+		throw new RemoteCallError(
+			"E_HOST_KEY_CHANGED",
+			`The presented host key does not match known_hosts for ${config.alias}`,
+			`Inspect the change manually with: ssh ${config.alias}`,
+		);
+	}
+	throw new RemoteCallError(
+		"E_HOST_KEY_UNKNOWN",
+		`No known_hosts entry found for ${config.alias}`,
+		`Verify the host once with: ssh ${config.alias}`,
+	);
+}

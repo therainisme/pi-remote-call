@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "hosts": ["server-a", "server-b"]
+}
