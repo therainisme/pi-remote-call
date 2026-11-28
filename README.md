@@ -23,13 +23,13 @@ Remote machine:
 ### npm
 
 ```sh
-pi install npm:pi-remote-call@0.1.0
+pi install npm:pi-remote-call@0.1.1
 ```
 
 ### GitHub
 
 ```sh
-pi install git:github.com/therainisme/pi-remote-call@v0.1.0
+pi install git:github.com/therainisme/pi-remote-call@v0.1.1
 ```
 
 ### Local directory
@@ -147,7 +147,7 @@ Connections also close during Pi session shutdown. A later call reconnects on de
 - Direct SSH aliases only. `ProxyJump` and `ProxyCommand` return an explicit unsupported-option error.
 - Standard `known_hosts` public keys are supported; CA-based `@cert-authority` trust is not implemented.
 - Remote targets are Linux/Bash systems, not Windows shells.
-- Remote paths use POSIX `/`. Backslashes in remote file names are not supported when Pi itself runs on Windows because Pi's native read parser processes them first.
+- Remote paths use POSIX `/`. Local Windows is supported. However, when Pi runs on Windows, `remote_read` cannot address a remote POSIX file name containing a literal backslash (`\`), because Pi's native read parser treats it as a path separator. Normal `/` paths and the other remote tools are unaffected.
 - No interactive terminal, port forwarding, remote Pi worker, or separate search tool. Use `remote_bash` with existing remote tools such as `rg` for search.
 - Atomic rename reduces partial-file writes but does not make a disconnected operation's outcome certain and does not prevent races.
 

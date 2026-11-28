@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 - 2026-11-28
+
+### Changed
+
+- Clarified namespace, tool, and parameter instructions, including non-interactive Bash and exact multi-edit semantics.
+- Clarified local Windows support and narrowed the documented path limitation to literal backslashes in remote file names read by `remote_read`.
+
 ## 0.1.0 - 2026-11-28
 
 ### Added
