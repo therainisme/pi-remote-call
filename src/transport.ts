@@ -37,6 +37,7 @@ command_pid=$!
   kill -KILL -- "-$command_pid" 2>/dev/null
 ) &
 watchdog_pid=$!
+set +m
 wait "$command_pid"
 status=$?
 kill "$watchdog_pid" 2>/dev/null
