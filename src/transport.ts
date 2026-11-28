@@ -1,8 +1,12 @@
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { posix } from "node:path";
 import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from "ssh2";
 import type { BashOperations, EditOperations, ReadOperations, WriteOperations } from "@earendil-works/pi-coding-agent";
 import { asRemoteCallError, RemoteCallError } from "./errors.ts";
 import { loadKnownHostEntries, verifyKnownHostKey, type KnownHostEntry } from "./host-key.ts";
+import type { PythonFileRequest } from "./python-files.ts";
+import { PYTHON_HELPER_SOURCE } from "./remote-helper.ts";
 import { remoteCommandScript, shellQuote } from "./remote-path.ts";
 import { resolveSshConfig, type EffectiveSshConfig } from "./ssh-config.ts";
 import {
@@ -11,6 +15,7 @@ import {
 	sftpMkdirP,
 	sftpReadFile,
 	sftpRealpath,
+	sftpUnlink,
 	sftpWriteFileAtomic,
 } from "./sftp.ts";
 
@@ -20,6 +25,8 @@ export interface RemoteHostFacts {
 	hostname: string;
 	user: string;
 	platform: string;
+	fileMode: "python" | "sftp";
+	python?: { path: string; version: string };
 }
 
 type AuthAttempt =
@@ -50,22 +57,40 @@ async function openChannel(client: Client, command: string): Promise<ClientChann
 	return new Promise((resolve, reject) => client.exec(command, (error, channel) => (error ? reject(error) : resolve(channel))));
 }
 
+export function hostProbeScript(): string {
+	return `python_path=
+python_version=
+if python_path=$(command -v python3 2>/dev/null); then
+  if ! python_version=$("$python_path" -c 'import sys; print(".".join(map(str, sys.version_info[:3]))) if sys.version_info >= (3, 8) else sys.exit(1)' 2>/dev/null); then
+    python_path=
+    python_version=
+  fi
+fi
+printf '%s\\n' "$(hostname)" "$(id -un)" "$(uname -s)" "$python_path" "$python_version"
+`;
+}
+
+export function parseHostProbe(alias: string, home: string, output: string, exitCode: number | null): RemoteHostFacts {
+	const [hostname = "", user = "", platform = "", pythonPath = "", pythonVersion = ""] = output.trimEnd().split(/\r?\n/);
+	if (exitCode !== 0 || !hostname || !user) {
+		throw new RemoteCallError("E_CONNECT", `Connected to ${alias}, but the Bash probe failed`, "Ensure bash, hostname, id, and uname are available remotely");
+	}
+	const python = pythonPath && pythonVersion ? { path: pythonPath, version: pythonVersion } : undefined;
+	return { alias, home, hostname, user, platform, fileMode: python ? "python" : "sftp", ...(python ? { python } : {}) };
+}
+
 async function probeHost(client: Client, alias: string, home: string): Promise<RemoteHostFacts> {
 	const channel = await openChannel(client, "bash -s");
 	let output = "";
 	channel.stdout.on("data", (data: Buffer) => (output += data.toString("utf8")));
-	channel.end("printf '%s\\n' \"$(hostname)\" \"$(id -un)\" \"$(uname -s)\"\n");
+	channel.end(hostProbeScript());
 	const exitCode = await new Promise<number | null>((resolve, reject) => {
 		let code: number | null = null;
 		channel.on("exit", (value: number | null) => (code = value));
 		channel.once("error", reject);
 		channel.once("close", () => resolve(code));
 	});
-	const [hostname = "", user = "", platform = ""] = output.trimEnd().split(/\r?\n/);
-	if (exitCode !== 0 || !hostname || !user) {
-		throw new RemoteCallError("E_CONNECT", `Connected to ${alias}, but the Bash probe failed`, "Ensure bash, hostname, id, and uname are available remotely");
-	}
-	return { alias, home, hostname, user, platform };
+	return parseHostProbe(alias, home, output, exitCode);
 }
 
 async function connectWithAttempt(
@@ -281,6 +306,48 @@ export class SshConnection {
 				else resolve({ exitCode });
 			});
 		});
+	}
+
+	async runPythonFileOperation(request: PythonFileRequest, signal?: AbortSignal): Promise<unknown> {
+		const python = this.facts.python;
+		if (!python) throw new RemoteCallError("E_REMOTE_HELPER", `Python 3 is not available for ${this.facts.alias}`);
+		if (this.closed) throw new RemoteCallError("E_CLOSED", `SSH connection is closed for ${this.facts.alias}`);
+		if (signal?.aborted) throw new Error("Operation aborted");
+		const requestPath = posix.join("/tmp", `pi-remote-call-${process.pid}-${randomBytes(12).toString("hex")}.json`);
+		try {
+			await sftpWriteFileAtomic(this.sftp, requestPath, JSON.stringify(request));
+			if (signal?.aborted) throw new Error("Operation aborted");
+			const chunks: Buffer[] = [];
+			const command = `${shellQuote(python.path)} -c ${shellQuote(PYTHON_HELPER_SOURCE)} ${shellQuote(requestPath)}`;
+			const { exitCode } = await this.exec(command, this.facts.home, {
+				onData: (data) => chunks.push(Buffer.from(data)),
+				signal,
+			});
+			const output = Buffer.concat(chunks).toString("utf8").trim();
+			let envelope: { ok?: unknown; result?: unknown; error?: { code?: unknown; message?: unknown } };
+			try {
+				envelope = JSON.parse(output) as typeof envelope;
+			} catch (error) {
+				throw new RemoteCallError(
+					"E_REMOTE_HELPER",
+					`Python helper on ${this.facts.alias} returned invalid output (exit ${exitCode}): ${output.slice(0, 2000)}`,
+					undefined,
+					{ cause: error },
+				);
+			}
+			if (envelope.ok === true && exitCode === 0) return envelope.result;
+			const code = typeof envelope.error?.code === "string" ? envelope.error.code : "E_REMOTE_HELPER";
+			const message = typeof envelope.error?.message === "string"
+				? envelope.error.message
+				: `Python helper on ${this.facts.alias} failed with exit code ${exitCode}`;
+			if (code === "E_EDIT") throw new Error(message);
+			if (code === "E_REMOTE_FILE_CHANGED" || code === "E_REMOTE_METADATA" || code === "E_REMOTE_HELPER") {
+				throw new RemoteCallError(code, message);
+			}
+			throw new RemoteCallError("E_REMOTE_HELPER", message);
+		} finally {
+			await sftpUnlink(this.sftp, requestPath).catch(() => undefined);
+		}
 	}
 
 	close(): void {

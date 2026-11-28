@@ -7,6 +7,8 @@ import {
 import { Type } from "typebox";
 import { editRemoteFile, remoteReadOperations, writeRemoteFile } from "./file-tools.ts";
 import type { HostManager } from "./host-manager.ts";
+import { pythonEditFile, pythonReadFile, pythonWriteFile, supportsPythonReadRange } from "./python-files.ts";
+import { detectImageMimeType } from "./sftp.ts";
 import { resolveRemotePath } from "./remote-path.ts";
 
 const namespace = {
@@ -107,6 +109,9 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 		async execute(id, { host, path, cwd, offset, limit }, signal, onUpdate) {
 			const connection = await manager.get(host);
 			const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
+			if (connection.facts.fileMode === "python" && !detectImageMimeType(absolutePath) && supportsPythonReadRange(offset, limit)) {
+				return pythonReadFile(connection, absolutePath, offset, limit, signal);
+			}
 			const tool = createReadTool("/", { operations: remoteReadOperations(connection.readOperations()) });
 			return tool.execute(id, { path: absolutePath, offset, limit }, signal, onUpdate);
 		},
@@ -115,7 +120,7 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 	pi.registerTool(defineTool({
 		name: "remote_write",
 		label: "Remote Write",
-		description: "Create or completely overwrite a file on an allowlisted SSH host through SFTP. Parent directories are created automatically",
+		description: "Create or completely overwrite a file on an allowlisted SSH host. Parent directories are created automatically; writes use a Python fast path when available and SFTP otherwise",
 		promptSnippet: "Create or overwrite files on a configured remote SSH host",
 		promptGuidelines: ["Use remote_write only for new remote files or complete rewrites; use remote_edit for targeted changes."],
 		parameters: Type.Object({
@@ -128,6 +133,10 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 		annotations: { destructiveHint: true, openWorldHint: true },
 		async execute(id, { host, path, content, cwd }, signal, onUpdate) {
 			const connection = await manager.get(host);
+			const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
+			if (connection.facts.fileMode === "python") {
+				return pythonWriteFile(connection, absolutePath, content, signal, path);
+			}
 			return writeRemoteFile(connection.facts.home, cwd ?? "~", path, content, connection.writeOperations(), signal);
 		},
 	}));
@@ -154,6 +163,10 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 		annotations: { destructiveHint: true, openWorldHint: true },
 		async execute(id, { host, path, cwd, edits }, signal, onUpdate) {
 			const connection = await manager.get(host);
+			const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
+			if (connection.facts.fileMode === "python") {
+				return pythonEditFile(connection, absolutePath, edits, signal, path);
+			}
 			return editRemoteFile(connection.facts.home, cwd ?? "~", path, edits, connection.editOperations(), signal);
 		},
 	}));

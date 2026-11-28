@@ -16,6 +16,8 @@ Local machine:
 Remote machine:
 
 - `sshd`, Bash, and SFTP already enabled
+- Optional but recommended: `python3` 3.8+ for remote-side text reads and edits. No pip packages are needed.
+- Without Python, text tools retain the SFTP behavior from version 0.1.1.
 - Standard `hostname`, `id`, `uname`, `kill`, and `sleep` commands
 
 ## Install
@@ -23,13 +25,13 @@ Remote machine:
 ### npm
 
 ```sh
-pi install npm:pi-remote-call@0.1.1
+pi install npm:pi-remote-call@0.2.0
 ```
 
 ### GitHub
 
 ```sh
-pi install git:github.com/therainisme/pi-remote-call@v0.1.1
+pi install git:github.com/therainisme/pi-remote-call@v0.2.0
 ```
 
 ### Local directory
@@ -52,6 +54,15 @@ Only aliases in `hosts[]` can be used. User, hostname, port, identity files, age
 Set `PI_REMOTE_CALL_CONFIG` to use a different local config path.
 
 Restart Pi after changing the allowlist. Connections are opened lazily and are not opened by `remote_hosts({action:"list"})`.
+
+## File execution modes
+
+Each new connection probes for Python 3 and reports `fileMode` in host status and diagnostics:
+
+- `python`: a bundled, standard-library-only helper runs once per text operation. Reads return only the requested range plus pagination metadata; edits return diff details without transferring the whole file to the local machine. Writes and edits use temporary files, metadata checks, and atomic replacement.
+- `sftp`: the original 0.1.1 behavior remains as a compatibility path. Pi's native read streams through SFTP, while edits are computed locally and written back through SFTP.
+
+Python is never installed by this extension. The helper runs without a daemon or a permanent remote installation. Fallback is selected before an operation starts: a Python operation that fails is never replayed through SFTP.
 
 ## Tools
 
@@ -95,7 +106,7 @@ Every execution tool requires `host`. There is no global current host, so calls 
 
 The example reads `~/notes/todo.md`. An optional `cwd` changes the base for relative paths. Absolute paths and `~/...` ignore `cwd`.
 
-Text pagination and head truncation use Pi's native read implementation. Supported images are read over SFTP and returned as native Pi image content.
+Text pagination and head truncation match Pi's native read behavior. In Python mode, the remote helper scans the file and returns only the selected range and pagination metadata. In SFTP mode, native read streams the file to the local machine as in 0.1.1. Supported images are always read over SFTP and returned as native Pi image content.
 
 ### `remote_write`
 
@@ -107,7 +118,7 @@ Text pagination and head truncation use Pi's native read implementation. Support
 }
 ```
 
-Creates parent directories, then writes through a same-directory temporary SFTP file and rename. Existing permission bits are preserved where SFTP supports them. This is for new files or complete rewrites.
+Creates parent directories and completely replaces the target. Python mode preserves ordinary permission bits, owner/group, and available xattrs, resolves symbolic links, and rejects unsafe hard-link or special-mode replacements. SFTP mode retains the 0.1.1 temporary-file and rename behavior. This tool is for new files or complete rewrites.
 
 ### `remote_edit`
 
@@ -121,7 +132,7 @@ Creates parent directories, then writes through a same-directory temporary SFTP 
 }
 ```
 
-All replacements must exactly and uniquely match disjoint regions of the same original file. Empty, missing, duplicate, overlapping, and no-op edits fail before writing. BOM and existing LF/CRLF line endings are preserved. Results contain Pi-native `diff`, `patch`, and `firstChangedLine` details.
+All replacements must exactly and uniquely match disjoint regions of the same original file. Empty, missing, duplicate, overlapping, and no-op edits fail before writing. BOM and existing LF/CRLF line endings are preserved. Results contain Pi-native `diff`, `patch`, and `firstChangedLine` details. Python mode performs the edit remotely and checks the file hash and metadata again immediately before replacement; a changed file is left untouched and returns `E_REMOTE_FILE_CHANGED`.
 
 ## Command
 
@@ -140,6 +151,7 @@ Connections also close during Pi session shutdown. A later call reconnects on de
 - Passwords, private-key passphrases, interactive 2FA, and keyboard-interactive authentication are not requested. Fix `ssh <alias>` so it works noninteractively first.
 - A failed command or write is not automatically replayed after reconnecting.
 - If a connection disappears before a command returns an exit status, the tool reports that its outcome is unknown.
+- Python is probed when a connection opens. There is no mid-operation fallback: once a helper starts, its failure is returned and the operation is not replayed through SFTP.
 - There are deliberately no request queues, concurrency limits, file locks, or forced serial writes. Avoid conflicting parallel edits. Concurrent writes to one path can overwrite one another.
 
 ## Limitations
@@ -149,7 +161,9 @@ Connections also close during Pi session shutdown. A later call reconnects on de
 - Remote targets are Linux/Bash systems, not Windows shells.
 - Remote paths use POSIX `/`. Local Windows is supported. However, when Pi runs on Windows, `remote_read` cannot address a remote POSIX file name containing a literal backslash (`\`), because Pi's native read parser treats it as a path separator. Normal `/` paths and the other remote tools are unaffected.
 - No interactive terminal, port forwarding, remote Pi worker, or separate search tool. Use `remote_bash` with existing remote tools such as `rg` for search.
-- Atomic rename reduces partial-file writes but does not make a disconnected operation's outcome certain and does not prevent races.
+- SFTP compatibility mode retains 0.1.1 behavior, including whole-file network reads and whole-file edit download/upload. Use Python mode for large remote text files.
+- Python edit loads file content into remote memory; read is line-streamed. Atomic rename reduces partial-file writes but cannot eliminate the small check/rename race or make a disconnected operation's outcome certain.
+- Python mode refuses hard-linked files, special mode bits, and metadata it cannot preserve. SFTP mode has the original 0.1.1 metadata and race limitations.
 
 ## Development
 
@@ -159,6 +173,8 @@ npm run check
 ```
 
 `npm run check` typechecks, builds, and runs unit/integration tests without opening SSH connections.
+
+Helper integration tests run when `python3` is available. Set `PI_REMOTE_CALL_PYTHON` to select a specific local interpreter; CI provisions Python explicitly. Tests use temporary local files and do not open SSH connections.
 
 Package layout:
 
@@ -170,6 +186,9 @@ src/transport.ts      SSH authentication, host-key verification, Bash channels
 src/sftp.ts           SFTP streams, directories, atomic writes
 src/file-tools.ts     remote POSIX paths, exact edits, native result details
 src/config.ts         allowlist-only configuration
+src/python-files.ts    Python result validation and native read formatting
+src/remote_helper.py   one-shot remote text read/write/edit helper
+src/remote-helper.ts   loads the bundled Python helper source
 ```
 
 MIT

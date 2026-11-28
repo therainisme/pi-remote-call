@@ -1,0 +1,172 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createReadTool, DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
+import { generateEditDetails } from "../src/file-tools.ts";
+import { formatPythonRead } from "../src/python-files.ts";
+
+function findPython(): string | undefined {
+	const candidates = [process.env.PI_REMOTE_CALL_PYTHON, "python3", "python"].filter((value): value is string => Boolean(value));
+	for (const candidate of candidates) {
+		const result = spawnSync(candidate, ["--version"], { encoding: "utf8", windowsHide: true });
+		if (result.status === 0) return candidate;
+	}
+	return undefined;
+}
+
+const python = findPython();
+const helper = join(process.cwd(), "src", "remote_helper.py");
+const pythonOptions = { skip: !python ? "Python 3 is not installed in this local test environment" : false };
+
+function withTempDir<T>(fn: (directory: string) => T): T {
+	const directory = mkdtempSync(join(tmpdir(), "pi-remote-call-test-"));
+	return fn(directory);
+}
+
+function runHelper(request: Record<string, unknown>) {
+	const result = spawnSync(python!, [helper, request.requestPath as string], { encoding: "utf8", windowsHide: true });
+	assert.equal(result.error, undefined);
+	return { status: result.status, envelope: JSON.parse(result.stdout) };
+}
+
+function invoke(request: Record<string, unknown>) {
+	return withTempDir((directory) => {
+		const requestPath = join(directory, "request.json");
+		writeFileSync(requestPath, JSON.stringify(request));
+		return runHelper({ ...request, requestPath });
+	});
+}
+
+test("Python helper remote read matches Pi native read output", pythonOptions, async () => {
+	await withTempDir(async (directory) => {
+		const path = join(directory, "large.txt");
+		writeFileSync(path, Array.from({ length: 10_000 }, (_, index) => `line-${index + 1}`).join("\n"));
+		for (const [offset, limit] of [[undefined, undefined], [4998, 3], [9999, 20], [1, 0]] as const) {
+			const response = invoke({ operation: "read", path, offset, limit });
+			assert.equal(response.status, 0, JSON.stringify(response.envelope));
+			assert.equal(response.envelope.ok, true);
+			const actual = formatPythonRead(path, offset, limit, response.envelope.result);
+			const native = await createReadTool("/").execute("call", { path, offset, limit });
+			const expected = native.content.find((block) => block.type === "text");
+			assert.equal(actual.structuredContent, expected && "text" in expected ? expected.text : "", `offset=${offset}, limit=${limit}`);
+		}
+	});
+});
+test("Python helper read matches native Unicode, long-line, and truncation behavior", pythonOptions, async () => {
+	await withTempDir(async (directory) => {
+		const fixtures = [
+			"alpha\r\nβeta\nlast\n",
+			"x".repeat(DEFAULT_MAX_BYTES + 1) + "\nnext",
+			"short\n" + "y".repeat(DEFAULT_MAX_BYTES + 1) + "\nlast",
+		];
+		for (let index = 0; index < fixtures.length; index++) {
+			const path = join(directory, `fixture-${index}.txt`);
+			writeFileSync(path, fixtures[index]);
+			const response = invoke({ operation: "read", path });
+			assert.equal(response.status, 0, JSON.stringify(response.envelope));
+			const actual = formatPythonRead(path, undefined, undefined, response.envelope.result);
+			const native = await createReadTool("/").execute("call", { path });
+			const expected = native.content.find((block) => block.type === "text");
+			assert.equal(actual.structuredContent, expected && "text" in expected ? expected.text : "", `fixture=${index}`);
+		}
+	});
+});
+
+test("Python helper write creates parents and writes UTF-8 content", pythonOptions, () => {
+	withTempDir((directory) => {
+		const path = join(directory, "nested", "notes.txt");
+		const response = invoke({ operation: "write", path, content: "你好\n" });
+		assert.equal(response.status, 0, JSON.stringify(response.envelope));
+		assert.equal(readFileSync(path, "utf8"), "你好\n");
+	});
+});
+
+
+test("Python helper preserves BOM and CRLF while returning diff details", pythonOptions, () => {
+	withTempDir((directory) => {
+		const path = join(directory, "notes.txt");
+		writeFileSync(path, "\uFEFFalpha\r\nbeta\r\ngamma\r\n");
+		const response = invoke({ operation: "edit", path, edits: [{ oldText: "beta", newText: "one\ntwo" }] });
+		assert.equal(response.status, 0, JSON.stringify(response.envelope));
+		assert.equal(readFileSync(path, "utf8"), "\uFEFFalpha\r\none\r\ntwo\r\ngamma\r\n");
+		assert.equal(response.envelope.result.details.firstChangedLine, 2);
+		assert.match(response.envelope.result.details.patch, /@@/);
+		assert.match(response.envelope.result.details.diff, /\+2 one/);
+		const expectedDetails = generateEditDetails(path, "alpha\nbeta\ngamma\n", "alpha\none\ntwo\ngamma\n");
+		assert.deepEqual(response.envelope.result.details, expectedDetails);
+	});
+});
+test("Python helper matches native multi-hunk edit details", pythonOptions, () => {
+	withTempDir((directory) => {
+		const path = join(directory, "many.txt");
+		const lines = Array.from({ length: 40 }, (_, index) => `line-${index + 1}`);
+		writeFileSync(path, lines.join("\n"));
+		const edits = [
+			{ oldText: "line-2\n", newText: "second\n" },
+			{ oldText: "line-35", newText: "thirty-fifth" },
+		];
+		const response = invoke({ operation: "edit", path, edits });
+		assert.equal(response.status, 0, JSON.stringify(response.envelope));
+		const updated = lines.map((line) => line === "line-2" ? "second" : line === "line-35" ? "thirty-fifth" : line).join("\n");
+		assert.deepEqual(response.envelope.result.details, generateEditDetails(path, lines.join("\n"), updated));
+		assert.equal(readFileSync(path, "utf8"), updated);
+	});
+});
+
+
+test("Python helper rejects ambiguous edits without modifying the file", pythonOptions, () => {
+	withTempDir((directory) => {
+		const path = join(directory, "notes.txt");
+		writeFileSync(path, "x x");
+		const response = invoke({ operation: "edit", path, edits: [{ oldText: "x", newText: "y" }] });
+		assert.equal(response.status, 1);
+		assert.equal(response.envelope.error.code, "E_EDIT");
+		assert.equal(readFileSync(path, "utf8"), "x x");
+	});
+});
+
+test("Python helper rejects a stale edit before replacing content", pythonOptions, () => {
+	withTempDir((directory) => {
+		const path = join(directory, "notes.txt");
+		writeFileSync(path, "original");
+		const source = `
+import importlib.util, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("helper", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+path = sys.argv[2]
+try:
+    module.atomic_write(path, b"replacement", "0" * 64, os.stat(path))
+except module.HelperError as error:
+    print(error.code)
+    sys.exit(42)
+sys.exit(0)
+`;
+		const result = spawnSync(python!, ["-c", source, helper, path], { encoding: "utf8", windowsHide: true });
+		assert.equal(result.status, 42, result.stderr);
+		assert.match(result.stdout, /E_REMOTE_FILE_CHANGED/);
+		assert.equal(readFileSync(path, "utf8"), "original");
+	});
+});
+
+test("Python helper follows symlinks and preserves ordinary file metadata", { skip: !python || process.platform === "win32" }, () => {
+	withTempDir((directory) => {
+		const target = join(directory, "target.txt");
+		const link = join(directory, "link.txt");
+		writeFileSync(target, "before");
+		chmodSync(target, 0o640);
+		symlinkSync(target, link);
+		const original = statSync(target);
+		const response = invoke({ operation: "edit", path: link, edits: [{ oldText: "before", newText: "after" }] });
+		assert.equal(response.status, 0, JSON.stringify(response.envelope));
+		assert.equal(lstatSync(link).isSymbolicLink(), true);
+		assert.equal(readFileSync(target, "utf8"), "after");
+		assert.equal(statSync(target).mode & 0o777, 0o640);
+		assert.equal(statSync(target).uid, original.uid);
+		assert.equal(statSync(target).gid, original.gid);
+	});
+});

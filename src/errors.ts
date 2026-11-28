@@ -8,6 +8,9 @@ export type RemoteCallErrorCode =
 	| "E_AUTH"
 	| "E_CONNECT"
 	| "E_DISCONNECTED"
+	| "E_REMOTE_HELPER"
+	| "E_REMOTE_FILE_CHANGED"
+	| "E_REMOTE_METADATA"
 	| "E_CLOSED";
 
 export class RemoteCallError extends Error {

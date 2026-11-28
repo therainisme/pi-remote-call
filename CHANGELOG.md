@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0 - 2026-11-28
+
+### Added
+
+- Optional Python 3 fast path for remote-side text pagination, complete writes, and exact edits with native result formatting.
+- Per-connection `fileMode` reporting and explicit Python/SFTP routing tests.
+- Remote edit conflict detection, symbolic-link handling, ordinary metadata preservation, and safe rejection of unsupported replacements.
+
+### Changed
+
+- Hosts without Python retain the 0.1.1 SFTP implementation. Python failures after an operation starts are never replayed through SFTP.
+- CI now provisions Python so helper contract tests run on Ubuntu, Windows, and macOS.
+
 ## 0.1.1 - 2026-11-28
 
 ### Changed

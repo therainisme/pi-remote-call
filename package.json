@@ -1,6 +1,6 @@
 {
   "name": "pi-remote-call",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Call shell and file tools on SSH hosts from one local Pi, with zero remote installation.",
   "license": "MIT",
   "repository": {
@@ -37,7 +37,7 @@
     ]
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/test/*.test.js",
     "check": "npm run typecheck && npm test",
