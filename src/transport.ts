@@ -40,8 +40,8 @@ watchdog_pid=$!
 set +m
 wait "$command_pid"
 status=$?
+disown %2 2>/dev/null
 kill "$watchdog_pid" 2>/dev/null
-wait "$watchdog_pid" 2>/dev/null
 exit "$status"
 `;
 }
