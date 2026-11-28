@@ -11,6 +11,16 @@
   "bugs": {
     "url": "https://github.com/therainisme/pi-remote-call/issues"
   },
+  "files": [
+    "src",
+    "CHANGELOG.md",
+    "README.md",
+    "LICENSE",
+    "pi-remote-call.json.example"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "engines": {
     "node": ">=22.19.0"
@@ -24,14 +34,14 @@
   "pi": {
     "extensions": [
       "./src/index.ts"
-    ],
-    "changelogPath": ""
+    ]
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/test/*.test.js",
-    "check": "npm run typecheck && npm test"
+    "check": "npm run typecheck && npm test",
+    "prepublishOnly": "npm run check && npm pack --dry-run"
   },
   "dependencies": {
     "diff": "^8.0.4",
