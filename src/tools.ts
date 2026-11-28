@@ -22,7 +22,7 @@ function textResult(text: string, details: unknown) {
 }
 
 export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): void {
-	const hostSchema = Type.Unsafe<string>({ type: "string", enum: manager.config.hosts, description: "Configured SSH alias" });
+	const hostSchema = Type.Unsafe<string>({ type: "string", enum: manager.config.hosts, description: "SSH alias from the configured hosts[] allowlist" });
 	const cwdSchema = Type.Optional(Type.String({ description: "Remote working directory; defaults to ~" }));
 	const bashOutputSchema = createBashTool(process.cwd()).outputSchema;
 	const readOutputSchema = createReadTool(process.cwd()).outputSchema;
@@ -30,11 +30,15 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 	pi.registerTool(defineTool({
 		name: "remote_hosts",
 		label: "Remote Hosts",
-		description: "List configured SSH aliases, show cached connection status, or diagnose a live connection",
+		description: "List allowlisted SSH aliases, show cached connection status, or test SSH/SFTP/Bash connectivity",
 		promptSnippet: "List or check SSH hosts available to remote_* tools",
 		promptGuidelines: ["Use remote_hosts to discover valid host values before a remote_* call when the user has not named a configured host."],
 		parameters: Type.Object({
-			action: Type.Unsafe<"list" | "status" | "diagnose">({ type: "string", enum: ["list", "status", "diagnose"] }),
+			action: Type.Unsafe<"list" | "status" | "diagnose">({
+				type: "string",
+				enum: ["list", "status", "diagnose"],
+				description: "list shows aliases; status shows cached state; diagnose opens a connection and requires host",
+			}),
 			host: Type.Optional(hostSchema),
 		}),
 		namespace,
@@ -61,7 +65,7 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 	pi.registerTool(defineTool({
 		name: "remote_bash",
 		label: "Remote Bash",
-		description: "Execute a Bash command on a configured SSH host. Output and truncation follow Pi's native bash tool.",
+		description: "Execute a non-interactive Bash command on an allowlisted SSH host. cwd defaults to the remote home; output and truncation follow Pi's native bash tool",
 		promptSnippet: "Execute Bash commands on a configured remote SSH host",
 		promptGuidelines: ["Use remote_bash for commands on a configured remote host; host is required and cwd defaults to ~."],
 		parameters: Type.Object({
@@ -87,7 +91,7 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 	pi.registerTool(defineTool({
 		name: "remote_read",
 		label: "Remote Read",
-		description: "Read a text file or image from a configured SSH host, with Pi's native pagination and truncation",
+		description: "Read a text file or image from an allowlisted SSH host. Relative paths resolve against cwd or the remote home; pagination and truncation follow Pi's native read tool",
 		promptSnippet: "Read files on a configured remote SSH host",
 		promptGuidelines: ["Use remote_read instead of remote_bash cat for remote file reads; host is required and relative paths start at cwd or ~."],
 		parameters: Type.Object({
@@ -111,7 +115,7 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 	pi.registerTool(defineTool({
 		name: "remote_write",
 		label: "Remote Write",
-		description: "Create or completely overwrite a file on a configured SSH host through SFTP",
+		description: "Create or completely overwrite a file on an allowlisted SSH host through SFTP. Parent directories are created automatically",
 		promptSnippet: "Create or overwrite files on a configured remote SSH host",
 		promptGuidelines: ["Use remote_write only for new remote files or complete rewrites; use remote_edit for targeted changes."],
 		parameters: Type.Object({
@@ -131,7 +135,7 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 	pi.registerTool(defineTool({
 		name: "remote_edit",
 		label: "Remote Edit",
-		description: "Apply exact text replacements to a file on a configured SSH host through SFTP",
+		description: "Apply exact, uniquely matched, non-overlapping replacements to one file on an allowlisted SSH host. All edits target the same original content; validation failure writes nothing",
 		promptSnippet: "Make exact-text edits on a configured remote SSH host",
 		promptGuidelines: ["Use remote_edit for targeted remote changes. Every edits[].oldText must exactly and uniquely match the remote file."],
 		parameters: Type.Object({
@@ -139,9 +143,12 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 			path: Type.String({ description: "Remote absolute path, ~/path, or path relative to cwd" }),
 			cwd: cwdSchema,
 			edits: Type.Array(Type.Object({
-				oldText: Type.String(),
-				newText: Type.String(),
-			}), { minItems: 1 }),
+				oldText: Type.String({ description: "Exact text to replace; it must occur exactly once in the original file" }),
+				newText: Type.String({ description: "Replacement text" }),
+			}), {
+				minItems: 1,
+				description: "One or more unique, non-overlapping replacements matched against the same original file",
+			}),
 		}),
 		namespace,
 		annotations: { destructiveHint: true, openWorldHint: true },
