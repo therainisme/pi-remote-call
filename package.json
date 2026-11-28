@@ -1,6 +1,6 @@
 {
   "name": "pi-remote-call",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Call shell and file tools on SSH hosts from one local Pi, with zero remote installation.",
   "license": "MIT",
   "repository": {

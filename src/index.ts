@@ -12,7 +12,8 @@ function errorMessage(error: unknown): string {
 function formatHosts(manager: HostManager): string {
 	return manager.list().map((host) => {
 		if (!host.connected) return `${host.host} — disconnected`;
-		return `${host.host} — ${host.user}@${host.hostname} (${host.platform}, ${host.fileMode}), home: ${host.home}`;
+		const cache = host.helperCache ? `, helper: ${host.helperCache}` : "";
+		return `${host.host} — ${host.user}@${host.hostname} (${host.platform}, ${host.fileMode}${cache}), home: ${host.home}`;
 	}).join("\n");
 }
 

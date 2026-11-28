@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 - 2026-11-28
+
+### Added
+
+- Versioned remote helper caching keyed by the protocol and complete source SHA-256, with per-connection verification, shared initialization, secure modes, `fsync`, and atomic installation.
+- `helperCache` host state reporting for `installed`, `hit`, and pre-operation `inline` fallback.
+
+### Changed
+
+- Helper JSON is parsed exclusively from stdout. Stderr is retained for diagnostics, while stdout contamination remains an explicit protocol error.
+
+### Fixed
+
+- Windows Git Bash/MSYS and Cygwin SSH paths such as `/c/...` now resolve as local files; Windows OpenSSH `__PROGRAMDATA__` known-hosts paths are expanded correctly.
+
 ## 0.2.0 - 2026-11-28
 
 ### Added

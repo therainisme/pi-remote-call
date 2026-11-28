@@ -56,6 +56,22 @@ function expandHome(path: string): string {
 	return path;
 }
 
+export function normalizeLocalSshPath(
+	path: string,
+	platform: NodeJS.Platform = process.platform,
+	programData = process.env.ProgramData ?? "C:\\ProgramData",
+): string {
+	const expanded = expandHome(path);
+	if (platform !== "win32") return expanded;
+	const drivePath = expanded.match(/^\/(?:cygdrive\/)?([A-Za-z])(?:\/(.*))?$/);
+	if (drivePath) return `${drivePath[1].toUpperCase()}:\\${(drivePath[2] ?? "").replace(/\//g, "\\")}`;
+	const programDataPath = expanded.match(/^__PROGRAMDATA__(?:[\\/](.*))?$/i);
+	if (programDataPath) {
+		return `${programData.replace(/[\\/]+$/, "")}\\${(programDataPath[1] ?? "").replace(/\//g, "\\")}`;
+	}
+	return expanded;
+}
+
 export function parseSshG(alias: string, output: string): EffectiveSshConfig {
 	const values = new Map<string, string[]>();
 	for (const line of output.split(/\r?\n/)) {
@@ -81,7 +97,7 @@ export function parseSshG(alias: string, output: string): EffectiveSshConfig {
 	if (!Number.isInteger(port) || port < 1 || port > 65535) {
 		throw new RemoteCallError("E_SSH_CONFIG", `Invalid SSH port for ${alias}: ${portText}`);
 	}
-	const identityFiles = (values.get("identityfile") ?? []).flatMap(splitSshWords).map(expandHome);
+	const identityFiles = (values.get("identityfile") ?? []).flatMap(splitSshWords).map((path) => normalizeLocalSshPath(path));
 	const configuredAgent = one("identityagent");
 	let identityAgent = configuredAgent;
 	if (configuredAgent?.startsWith("$")) identityAgent = process.env[configuredAgent.slice(1)];
@@ -91,7 +107,7 @@ export function parseSshG(alias: string, output: string): EffectiveSshConfig {
 	const knownHostsFiles = [
 		...(values.get("userknownhostsfile") ?? []).flatMap(splitSshWords),
 		...(values.get("globalknownhostsfile") ?? []).flatMap(splitSshWords),
-	].map(expandHome);
+	].map((path) => normalizeLocalSshPath(path));
 	if (knownHostsFiles.length === 0) knownHostsFiles.push(join(homedir(), ".ssh", "known_hosts"));
 	const proxyJump = one("proxyjump");
 	return {

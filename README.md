@@ -25,13 +25,13 @@ Remote machine:
 ### npm
 
 ```sh
-pi install npm:pi-remote-call@0.2.0
+pi install npm:pi-remote-call@0.3.0
 ```
 
 ### GitHub
 
 ```sh
-pi install git:github.com/therainisme/pi-remote-call@v0.2.0
+pi install git:github.com/therainisme/pi-remote-call@v0.3.0
 ```
 
 ### Local directory
@@ -62,7 +62,9 @@ Each new connection probes for Python 3 and reports `fileMode` in host status an
 - `python`: a bundled, standard-library-only helper runs once per text operation. Reads return only the requested range plus pagination metadata; edits return diff details without transferring the whole file to the local machine. Writes and edits use temporary files, metadata checks, and atomic replacement.
 - `sftp`: the original 0.1.1 behavior remains as a compatibility path. Pi's native read streams through SFTP, while edits are computed locally and written back through SFTP.
 
-Python is never installed by this extension. The helper runs without a daemon or a permanent remote installation. Fallback is selected before an operation starts: a Python operation that fails is never replayed through SFTP.
+Python is never installed by this extension. The helper runs without a daemon, remote Pi, Node.js, or MCP server. Its source is cached at `~/.pi/agent/cache/pi-remote-call/helper-v1-<sha256>.py`; the directory is mode `0700` and the helper is `0600`. Each connection verifies the regular file, size, and SHA-256 before its first cached operation, and concurrent callers share that initialization. Cache installation uses a temporary file, `fsync`, and atomic rename. Old versions are not deleted automatically.
+
+If the cache cannot be prepared, the helper source is sent inline instead. Fallback is selected before an operation starts: a Python operation that fails is never replayed through SFTP. Host status reports `helperCache` as `installed`, `hit`, or `inline` after initialization.
 
 ## Tools
 
@@ -188,7 +190,8 @@ src/file-tools.ts     remote POSIX paths, exact edits, native result details
 src/config.ts         allowlist-only configuration
 src/python-files.ts    Python result validation and native read formatting
 src/remote_helper.py   one-shot remote text read/write/edit helper
-src/remote-helper.ts   loads the bundled Python helper source
+src/remote-helper.ts   helper source identity and versioned cache path
+src/python-protocol.ts helper stdout/stderr and JSON response handling
 ```
 
 MIT

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { parseSshG, splitSshWords } from "../src/ssh-config.ts";
+import { normalizeLocalSshPath, parseSshG, splitSshWords } from "../src/ssh-config.ts";
 
 const sample = `user alice
 hostname "host.example.com"
@@ -43,4 +43,14 @@ test("parseSshG retains unsupported proxy settings for an explicit error", () =>
 test("parseSshG rejects missing hosts and invalid ports", () => {
 	assert.throws(() => parseSshG("bad", "user alice\nport 22\n"), /no hostname/);
 	assert.throws(() => parseSshG("bad", "hostname host\nport nope\n"), /Invalid SSH port/);
+});
+
+test("normalizeLocalSshPath converts MSYS, Cygwin, and Windows OpenSSH paths", () => {
+	assert.equal(normalizeLocalSshPath("/c/Users/test/.ssh/known_hosts", "win32"), "C:\\Users\\test\\.ssh\\known_hosts");
+	assert.equal(normalizeLocalSshPath("/cygdrive/d/work/key", "win32"), "D:\\work\\key");
+	assert.equal(
+		normalizeLocalSshPath("__PROGRAMDATA__\\ssh/ssh_known_hosts", "win32", "D:\\ProgramData"),
+		"D:\\ProgramData\\ssh\\ssh_known_hosts",
+	);
+	assert.equal(normalizeLocalSshPath("/home/alice/.ssh/known_hosts", "linux"), "/home/alice/.ssh/known_hosts");
 });

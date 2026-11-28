@@ -6,7 +6,8 @@ import type { BashOperations, EditOperations, ReadOperations, WriteOperations } 
 import { asRemoteCallError, RemoteCallError } from "./errors.ts";
 import { loadKnownHostEntries, verifyKnownHostKey, type KnownHostEntry } from "./host-key.ts";
 import type { PythonFileRequest } from "./python-files.ts";
-import { PYTHON_HELPER_SOURCE } from "./remote-helper.ts";
+import { PYTHON_HELPER_BYTES, PYTHON_HELPER_SHA256, PYTHON_HELPER_SOURCE, pythonHelperCachePath } from "./remote-helper.ts";
+import { parsePythonHelperResponse } from "./python-protocol.ts";
 import { remoteCommandScript, shellQuote } from "./remote-path.ts";
 import { resolveSshConfig, type EffectiveSshConfig } from "./ssh-config.ts";
 import {
@@ -15,6 +16,8 @@ import {
 	sftpMkdirP,
 	sftpReadFile,
 	sftpRealpath,
+	sftpLstat,
+	sftpSetStat,
 	sftpUnlink,
 	sftpWriteFileAtomic,
 } from "./sftp.ts";
@@ -27,6 +30,7 @@ export interface RemoteHostFacts {
 	platform: string;
 	fileMode: "python" | "sftp";
 	python?: { path: string; version: string };
+	helperCache?: "hit" | "installed" | "inline";
 }
 
 type AuthAttempt =
@@ -156,6 +160,7 @@ export class SshConnection {
 	readonly facts: RemoteHostFacts;
 	onClose?: () => void;
 	private closed = false;
+	private helperReady?: Promise<string | undefined>;
 
 	private constructor(
 		readonly client: Client,
@@ -255,7 +260,7 @@ export class SshConnection {
 	private async exec(
 		command: string,
 		cwd: string,
-		options: { onData: (data: Buffer) => void; signal?: AbortSignal; timeout?: number },
+		options: { onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeout?: number },
 	): Promise<{ exitCode: number | null }> {
 		if (this.closed) throw new RemoteCallError("E_CLOSED", `SSH connection is closed for ${this.facts.alias}`);
 		if (options.signal?.aborted) throw new Error("Operation aborted");
@@ -280,7 +285,7 @@ export class SshConnection {
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 		if (options.signal?.aborted) onAbort();
 		channel.stdout.on("data", options.onData);
-		channel.stderr.on("data", options.onData);
+		channel.stderr.on("data", options.onStderr ?? options.onData);
 		channel.on("exit", (code: number | null) => {
 			exitSeen = true;
 			exitCode = typeof code === "number" ? code : null;
@@ -308,43 +313,75 @@ export class SshConnection {
 		});
 	}
 
+	private async verifyPythonHelper(path: string): Promise<boolean> {
+		const python = this.facts.python;
+		if (!python) return false;
+		const stdoutChunks: Buffer[] = [];
+		const source = "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],\"rb\").read()).hexdigest())";
+		try {
+			const { exitCode } = await this.exec(`${shellQuote(python.path)} -c ${shellQuote(source)} ${shellQuote(path)}`, this.facts.home, {
+				onData: (data) => stdoutChunks.push(Buffer.from(data)),
+				onStderr: () => undefined,
+			});
+			return exitCode === 0 && Buffer.concat(stdoutChunks).toString("utf8").trim() === PYTHON_HELPER_SHA256;
+		} catch {
+			return false;
+		}
+	}
+
+	private preparePythonHelper(): Promise<string | undefined> {
+		if (!this.helperReady) {
+			this.helperReady = (async () => {
+				const cachePath = pythonHelperCachePath(this.facts.home);
+				const cacheDirectory = posix.dirname(cachePath);
+				try {
+					const cached = await sftpLstat(this.sftp, cachePath).catch(() => undefined);
+					if (cached?.isFile() && cached.size === PYTHON_HELPER_BYTES && (cached.mode & 0o077) === 0 && await this.verifyPythonHelper(cachePath)) {
+						this.facts.helperCache = "hit";
+						return cachePath;
+					}
+					await sftpMkdirP(this.sftp, cacheDirectory);
+					await sftpSetStat(this.sftp, cacheDirectory, { mode: 0o700 });
+					await sftpWriteFileAtomic(this.sftp, cachePath, PYTHON_HELPER_SOURCE, true);
+					await sftpSetStat(this.sftp, cachePath, { mode: 0o600 });
+					if (!await this.verifyPythonHelper(cachePath)) throw new Error("Cached helper hash verification failed");
+					this.facts.helperCache = "installed";
+					return cachePath;
+				} catch {
+					this.facts.helperCache = "inline";
+					return undefined;
+				}
+			})();
+		}
+		return this.helperReady;
+	}
+
 	async runPythonFileOperation(request: PythonFileRequest, signal?: AbortSignal): Promise<unknown> {
 		const python = this.facts.python;
 		if (!python) throw new RemoteCallError("E_REMOTE_HELPER", `Python 3 is not available for ${this.facts.alias}`);
 		if (this.closed) throw new RemoteCallError("E_CLOSED", `SSH connection is closed for ${this.facts.alias}`);
 		if (signal?.aborted) throw new Error("Operation aborted");
+		const helperPath = await this.preparePythonHelper();
 		const requestPath = posix.join("/tmp", `pi-remote-call-${process.pid}-${randomBytes(12).toString("hex")}.json`);
 		try {
 			await sftpWriteFileAtomic(this.sftp, requestPath, JSON.stringify(request));
 			if (signal?.aborted) throw new Error("Operation aborted");
-			const chunks: Buffer[] = [];
-			const command = `${shellQuote(python.path)} -c ${shellQuote(PYTHON_HELPER_SOURCE)} ${shellQuote(requestPath)}`;
+			const stdoutChunks: Buffer[] = [];
+			const stderrChunks: Buffer[] = [];
+			const command = helperPath
+				? `${shellQuote(python.path)} ${shellQuote(helperPath)} ${shellQuote(requestPath)}`
+				: `${shellQuote(python.path)} -c ${shellQuote(PYTHON_HELPER_SOURCE)} ${shellQuote(requestPath)}`;
 			const { exitCode } = await this.exec(command, this.facts.home, {
-				onData: (data) => chunks.push(Buffer.from(data)),
+				onData: (data) => stdoutChunks.push(Buffer.from(data)),
+				onStderr: (data) => stderrChunks.push(Buffer.from(data)),
 				signal,
 			});
-			const output = Buffer.concat(chunks).toString("utf8").trim();
-			let envelope: { ok?: unknown; result?: unknown; error?: { code?: unknown; message?: unknown } };
-			try {
-				envelope = JSON.parse(output) as typeof envelope;
-			} catch (error) {
-				throw new RemoteCallError(
-					"E_REMOTE_HELPER",
-					`Python helper on ${this.facts.alias} returned invalid output (exit ${exitCode}): ${output.slice(0, 2000)}`,
-					undefined,
-					{ cause: error },
-				);
-			}
-			if (envelope.ok === true && exitCode === 0) return envelope.result;
-			const code = typeof envelope.error?.code === "string" ? envelope.error.code : "E_REMOTE_HELPER";
-			const message = typeof envelope.error?.message === "string"
-				? envelope.error.message
-				: `Python helper on ${this.facts.alias} failed with exit code ${exitCode}`;
-			if (code === "E_EDIT") throw new Error(message);
-			if (code === "E_REMOTE_FILE_CHANGED" || code === "E_REMOTE_METADATA" || code === "E_REMOTE_HELPER") {
-				throw new RemoteCallError(code, message);
-			}
-			throw new RemoteCallError("E_REMOTE_HELPER", message);
+			return parsePythonHelperResponse(
+				this.facts.alias,
+				Buffer.concat(stdoutChunks).toString("utf8"),
+				Buffer.concat(stderrChunks).toString("utf8"),
+				exitCode,
+			);
 		} finally {
 			await sftpUnlink(this.sftp, requestPath).catch(() => undefined);
 		}
