@@ -13,7 +13,8 @@ const namespace = {
 	name: "remote-call",
 	aliases: ["remote_call"],
 	description: "Shell and file tools on configured SSH hosts; no remote Pi or agent is installed.",
-	instructions: "Every remote tool requires host, which must exactly match an entry in the configured hosts[] SSH alias allowlist. cwd defaults to the remote user's home directory.",
+	instructions:
+		"remote_bash, remote_read, remote_write, and remote_edit require host. remote_hosts requires host only when action=diagnose. host must exactly match an entry in the configured hosts[] SSH alias allowlist. cwd defaults to the remote user's home directory.",
 };
 
 function textResult(text: string, details: unknown) {
