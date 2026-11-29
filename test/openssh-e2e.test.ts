@@ -279,7 +279,11 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 
 	await t.test("SSH loss on either side of atomic rename reports an unknown write outcome", async () => {
 		for (const mode of ["before", "after"] as const) {
-			const connection = await SshConnection.connectResolved(targetConfig());
+			const port = await freePort();
+			processes.push(await startSshd(root, `disconnect-${mode}`, port, targetHostKey, authorizedKeys));
+			const faultKnownHosts = join(root, `disconnect-${mode}-known-hosts`);
+			await writeFile(faultKnownHosts, `[127.0.0.1]:${port} ${targetPublic}\n`, { mode: 0o600 });
+			const connection = await SshConnection.connectResolved(targetConfig({ port, knownHostsFiles: [faultKnownHosts] }));
 			try {
 				connection.facts.home = root;
 				const target = join(root, `disconnect-${mode}.txt`);
