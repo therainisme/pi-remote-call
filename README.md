@@ -25,13 +25,13 @@ Remote machine:
 ### npm
 
 ```sh
-pi install npm:pi-remote-call@0.3.3
+pi install npm:pi-remote-call@0.3.4
 ```
 
 ### GitHub
 
 ```sh
-pi install git:github.com/therainisme/pi-remote-call@v0.3.3
+pi install git:github.com/therainisme/pi-remote-call@v0.3.4
 ```
 
 ### Local directory
