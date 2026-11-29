@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.4 - Unreleased
+
+### Added
+
+- `remote_hosts diagnose` now returns per-hop, per-stage reports for SSH config, security policy, known-hosts loading, transport, host-key verification, authentication, SFTP, and Bash. Failures return `ok: false` with sanitized error details instead of discarding completed stages.
+- Interrupted Python and SFTP writes/edits now use `E_REMOTE_FILE_UNKNOWN` with `outcome: "unknown"` when the target state cannot be proven. The error explicitly requires inspecting the target before retrying; no operation is replayed.
+
+### Fixed
+
+- Cancellation before a write starts remains an ordinary abort, while cancellation after a confirmed successful write no longer hides that success. Explicit helper validation and conflict errors retain their original meanings.
+
+### Tests
+
+- Add real OpenSSH fault injection immediately before and after atomic rename. Both SSH loss and cancellation verify the actual old/new target content while reporting an unknown outcome.
+
 ## 0.3.3 - 2026-11-29
 
 ### Security

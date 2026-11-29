@@ -80,7 +80,7 @@ Every execution tool requires `host`. There is no global current host, so calls 
 
 - `list`: list configured aliases and cached connection state.
 - `status`: inspect cached state without opening a connection.
-- `diagnose`: resolve SSH configuration, verify the host key, authenticate, initialize SFTP, and run a Bash probe.
+- `diagnose`: return per-hop stages for SSH config, security policy, known-hosts loading, transport, host-key verification, authentication, SFTP, and Bash. Failures return `ok: false`, preserve completed stages, and include a sanitized error without a stack or raw cause chain.
 
 ### `remote_bash`
 
@@ -154,6 +154,7 @@ Connections also close during Pi session shutdown. A later call reconnects on de
 - Passwords, private-key passphrases, interactive 2FA, and keyboard-interactive authentication are not requested. Fix `ssh <alias>` so it works noninteractively first.
 - A failed command or write is not automatically replayed after reconnecting.
 - Bash commands use a random stderr completion marker to recover the real exit code if SSH omits `exit-status`. If both are absent, the outcome remains unknown. A Python helper success is accepted without either status only when its complete JSON envelope contains `result`; writes are never replayed.
+- Once a write or edit has started, cancellation, timeout, transport loss, or an untrustworthy helper response returns `E_REMOTE_FILE_UNKNOWN` with `outcome: "unknown"`. Inspect the target before retrying. Pre-start cancellation and explicit helper validation errors keep their original meanings; a confirmed successful write remains successful if cancellation arrives afterward.
 - Python is probed when a connection opens. There is no mid-operation fallback: once a helper starts, its failure is returned and the operation is not replayed through SFTP.
 - There are deliberately no request queues, concurrency limits, file locks, or forced serial writes. Avoid conflicting parallel edits. Concurrent writes to one path can overwrite one another.
 
@@ -177,7 +178,7 @@ npm run check
 
 `npm run check` typechecks, builds, and runs unit/integration tests. It does not open SSH connections unless `PI_REMOTE_CALL_E2E=1` is explicitly set on Linux.
 
-Helper integration tests run when `python3` is available. Set `PI_REMOTE_CALL_PYTHON` to select a specific local interpreter; CI provisions Python explicitly. Ordinary local tests do not open SSH connections. Ubuntu CI additionally installs OpenSSH server and sets `PI_REMOTE_CALL_E2E=1` to run direct, ProxyJump, ProxyCommand, file-operation, host-key diagnostics, session loss, cancellation, cache corruption/fallback, and injected `fsync` failure against temporary local `sshd` instances with generated keys and random ports.
+Helper integration tests run when `python3` is available. Set `PI_REMOTE_CALL_PYTHON` to select a specific local interpreter; CI provisions Python explicitly. Ordinary local tests do not open SSH connections. Ubuntu CI additionally installs OpenSSH server and sets `PI_REMOTE_CALL_E2E=1` to run direct, ProxyJump, ProxyCommand, file-operation, host-key diagnostics, session loss, cancellation, disconnects immediately before/after atomic rename, cache corruption/fallback, and injected `fsync` failure against temporary local `sshd` instances with generated keys and random ports.
 
 Package layout:
 
