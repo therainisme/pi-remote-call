@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
-import { tmpdir, userInfo } from "node:os";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
@@ -90,7 +90,7 @@ async function exerciseBash(connection: SshConnection, expected: string): Promis
 }
 
 test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !enabled }, async (t) => {
-	const root = await mkdtemp(join(tmpdir(), "pi-remote-call-openssh-"));
+	const root = await mkdtemp(join(userInfo().homedir, ".pi-remote-call-openssh-"));
 	await chmod(root, 0o700);
 	const processes: ChildProcess[] = [];
 	t.after(async () => {
