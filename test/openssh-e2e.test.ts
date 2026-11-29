@@ -58,13 +58,17 @@ async function startSshd(root: string, name: string, port: number, hostKey: stri
 		`AllowUsers ${userInfo().username}`,
 		"Subsystem sftp internal-sftp",
 		`PidFile ${join(root, `${name}.pid`)}`,
-		"LogLevel ERROR",
+		"LogLevel VERBOSE",
 		"",
 	];
 	await writeFile(configPath, lines.join("\n"), { mode: 0o600 });
 	const child = spawn(sshd, ["-D", "-e", "-f", configPath], { stdio: ["ignore", "ignore", "pipe"] });
 	let diagnostic = "";
-	child.stderr?.on("data", (data) => (diagnostic += data.toString("utf8")));
+	child.stderr?.on("data", (data) => {
+		const text = data.toString("utf8");
+		diagnostic += text;
+		for (const line of text.trimEnd().split(/\r?\n/)) console.log(`# sshd ${name}: ${line}`);
+	});
 	await waitForPort(port, child, () => diagnostic);
 	return child;
 }
