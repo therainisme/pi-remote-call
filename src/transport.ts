@@ -134,7 +134,6 @@ async function connectWithAttempt(
 		else options.privateKey = attempt.privateKey;
 		const onError = (error: Error) => {
 			client.end();
-			sock?.destroy();
 			if (hostKeyError) return reject(hostKeyError);
 			reject(error);
 		};
@@ -232,7 +231,6 @@ async function connectClient(
 				const client = await connectWithAttempt(config, knownHosts, attempt, sock);
 				return { client, parents };
 			} catch (error) {
-				sock?.destroy();
 				lastError = error;
 				if (error instanceof RemoteCallError && (error.code.startsWith("E_HOST_KEY") || error.code === "E_UNSUPPORTED_SSH_OPTION")) throw error;
 			}
