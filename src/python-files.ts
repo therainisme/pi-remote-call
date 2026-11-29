@@ -146,7 +146,6 @@ export async function pythonWriteFile(
 ) {
 	throwIfAborted(signal);
 	await executor.runPythonFileOperation({ operation: "write", path, content }, signal);
-	throwIfAborted(signal);
 	return { content: [{ type: "text" as const, text: `Successfully wrote to ${displayPath}` }], details: undefined };
 }
 
@@ -160,7 +159,6 @@ export async function pythonEditFile(
 	if (edits.length === 0) throw new Error("Edit tool input is invalid. edits must contain at least one replacement.");
 	throwIfAborted(signal);
 	const response = record(await executor.runPythonFileOperation({ operation: "edit", path, displayPath, edits }, signal), "edit");
-	throwIfAborted(signal);
 	const details = record(response.details, "edit details") as unknown as EditToolDetails;
 	return {
 		content: [{ type: "text" as const, text: `Successfully replaced ${edits.length} block(s) in ${displayPath}.` }],

@@ -4,7 +4,7 @@ import { posix } from "node:path";
 import type { Duplex } from "node:stream";
 import { Client, type ClientChannel, type ConnectConfig, type ServerHostKeyAlgorithm, type SFTPWrapper } from "ssh2";
 import type { BashOperations, EditOperations, ReadOperations, WriteOperations } from "@earendil-works/pi-coding-agent";
-import { asRemoteCallError, RemoteCallError } from "./errors.ts";
+import { asRemoteCallError, RemoteCallError, unknownRemoteFileOutcome } from "./errors.ts";
 import { ExitMarkerFilter } from "./exit-marker.ts";
 import { loadKnownHostEntries, selectServerHostKeyAlgorithms, verifyKnownHostKey, type KnownHostEntry } from "./host-key.ts";
 import type { PythonFileRequest } from "./python-files.ts";
@@ -13,6 +13,7 @@ import { parsePythonHelperResponse } from "./python-protocol.ts";
 import { openProxyCommand, parseProxyJumpDestination } from "./proxy.ts";
 import { remoteCommandScript, shellQuote } from "./remote-path.ts";
 import { resolveSshConfig, type EffectiveSshConfig } from "./ssh-config.ts";
+import type { ConnectionDiagnosticObserver } from "./diagnostics.ts";
 import {
 	detectImageMimeType,
 	sftpAccess,
@@ -108,6 +109,7 @@ async function connectWithAttempt(
 	attempt: AuthAttempt,
 	sock?: Duplex,
 	hostKeyAlgorithms?: ServerHostKeyAlgorithm[],
+	observer?: ConnectionDiagnosticObserver,
 ): Promise<Client> {
 	return new Promise((resolve, reject) => {
 		const client = new Client();
@@ -123,8 +125,12 @@ async function connectWithAttempt(
 			keepaliveInterval: 15_000,
 			keepaliveCountMax: 2,
 			hostVerifier: (key: Buffer) => {
+				observer?.({ hop: config.alias, stage: "transport", status: "passed" });
+				observer?.({ hop: config.alias, stage: "hostKey", status: "started" });
 				try {
 					verifyKnownHostKey(config, knownHosts, key);
+					observer?.({ hop: config.alias, stage: "hostKey", status: "passed" });
+					observer?.({ hop: config.alias, stage: "authentication", status: "started" });
 					return true;
 				} catch (error) {
 					hostKeyError = error as RemoteCallError;
@@ -145,6 +151,7 @@ async function connectWithAttempt(
 		};
 		client.on("error", onError);
 		client.once("ready", () => {
+			observer?.({ hop: config.alias, stage: "authentication", status: "passed" });
 			settled = true;
 			client.removeListener("error", onError);
 			client.on("error", () => undefined);
@@ -203,7 +210,9 @@ async function connectClient(
 	resolver: SshConfigResolver,
 	stack: string[] = [],
 	via?: () => Promise<Duplex>,
+	observer?: ConnectionDiagnosticObserver,
 ): Promise<ClientTransport> {
+	observer?.({ hop: config.alias, stage: "securityPolicy", status: "started" });
 	if (stack.includes(config.alias)) throw new RemoteCallError("E_SSH_CONFIG", `ProxyJump cycle detected at ${config.alias}`);
 	if (!via && config.proxyJump && config.proxyCommand) {
 		throw new RemoteCallError("E_SSH_CONFIG", `${config.alias} has both ProxyJump and ProxyCommand; use one proxy method`);
@@ -216,7 +225,9 @@ async function connectClient(
 		);
 	}
 	const hostKeyAlgorithms = selectServerHostKeyAlgorithms(config);
+	observer?.({ hop: config.alias, stage: "securityPolicy", status: "passed" });
 	let transportDescription = via ? `ProxyJump forwarding for ${config.alias}` : `SSH transport for ${config.alias}`;
+	let transportKind: "direct" | "forwarded" | "proxyJump" | "proxyCommand" = via ? "forwarded" : "direct";
 	const parents: Client[] = [];
 	try {
 		// A socket supplied by an explicit ProxyJump list defines this hop's route.
@@ -224,14 +235,17 @@ async function connectClient(
 		let socketFactory = via;
 		if (!socketFactory && config.proxyJump) {
 			transportDescription = `ProxyJump transport for ${config.alias}`;
+			transportKind = "proxyJump";
 			const specifications = config.proxyJump.split(",").map((value) => value.trim()).filter(Boolean);
 			if (specifications.length === 0) throw new RemoteCallError("E_SSH_CONFIG", `ProxyJump is empty for ${config.alias}`);
 			let previous: Client | undefined;
 			for (const specification of specifications) {
+				observer?.({ hop: specification, stage: "sshConfig", status: "started" });
 				const jumpConfig = await resolver(specification);
+				observer?.({ hop: specification, stage: "sshConfig", status: "passed" });
 				const upstream = previous;
 				const nextVia = upstream ? () => forwardOut(upstream, jumpConfig.host, jumpConfig.port) : undefined;
-				const jump = await connectClient(jumpConfig, resolver, [...stack, config.alias], nextVia);
+				const jump = await connectClient(jumpConfig, resolver, [...stack, config.alias], nextVia, observer);
 				parents.push(...jump.parents, jump.client);
 				previous = jump.client;
 			}
@@ -240,9 +254,12 @@ async function connectClient(
 			socketFactory = () => forwardOut(jump, config.host, config.port);
 		} else if (!socketFactory && config.proxyCommand) {
 			transportDescription = `ProxyCommand transport for ${config.alias}`;
+			transportKind = "proxyCommand";
 			socketFactory = async () => openProxyCommand(config);
 		}
+		observer?.({ hop: config.alias, stage: "knownHosts", status: "started" });
 		const knownHosts = await loadKnownHostEntries(config);
+		observer?.({ hop: config.alias, stage: "knownHosts", status: "passed" });
 		if (knownHosts.some((entry) => entry.certAuthority) && !knownHosts.some((entry) => !entry.certAuthority)) {
 			throw new RemoteCallError(
 				"E_UNSUPPORTED_SSH_OPTION",
@@ -251,14 +268,16 @@ async function connectClient(
 			);
 		}
 		const attempts = await authAttempts(config);
+		observer?.({ hop: config.alias, stage: "authentication", status: "started" });
 		if (attempts.length === 0) {
 			throw new RemoteCallError("E_AUTH", `No local ssh-agent or readable private key found for ${config.alias}`, `Run: ssh ${config.alias}`);
 		}
 		let lastError: unknown;
 		for (const attempt of attempts) {
 			try {
+			observer?.({ hop: config.alias, stage: "transport", status: "started", transport: transportKind });
 				const sock = socketFactory ? await socketFactory() : undefined;
-				const client = await connectWithAttempt(config, knownHosts, attempt, sock, hostKeyAlgorithms);
+				const client = await connectWithAttempt(config, knownHosts, attempt, sock, hostKeyAlgorithms, observer);
 				return { client, parents };
 			} catch (error) {
 				lastError = error;
@@ -301,18 +320,25 @@ export class SshConnection {
 		});
 	}
 
-	static async connect(alias: string): Promise<SshConnection> {
-		return this.connectResolved(await resolveSshConfig(alias), defaultJumpResolver);
+	static async connect(alias: string, observer?: ConnectionDiagnosticObserver): Promise<SshConnection> {
+		observer?.({ hop: alias, stage: "sshConfig", status: "started" });
+		const config = await resolveSshConfig(alias);
+		observer?.({ hop: alias, stage: "sshConfig", status: "passed" });
+		return this.connectResolved(config, defaultJumpResolver, observer);
 	}
 
-	static async connectResolved(config: EffectiveSshConfig, resolver: SshConfigResolver = defaultJumpResolver): Promise<SshConnection> {
-		const { client, parents } = await connectClient(config, resolver);
+	static async connectResolved(config: EffectiveSshConfig, resolver: SshConfigResolver = defaultJumpResolver, observer?: ConnectionDiagnosticObserver): Promise<SshConnection> {
+		const { client, parents } = await connectClient(config, resolver, [], undefined, observer);
 		try {
+			observer?.({ hop: config.alias, stage: "sftp", status: "started" });
 			const sftp = await new Promise<SFTPWrapper>((resolve, reject) =>
 				client.sftp((error, value) => (error ? reject(error) : resolve(value))),
 			);
 			const home = await sftpRealpath(sftp, ".");
+			observer?.({ hop: config.alias, stage: "sftp", status: "passed" });
+			observer?.({ hop: config.alias, stage: "bash", status: "started" });
 			const facts = await probeHost(client, config.alias, home);
+			observer?.({ hop: config.alias, stage: "bash", status: "passed" });
 			return new SshConnection(client, sftp, facts, parents);
 		} catch (error) {
 			client.end();
@@ -344,17 +370,29 @@ export class SshConnection {
 		};
 	}
 
+	private async writeSftpFile(path: string, content: string, operation: "write" | "edit"): Promise<void> {
+		try {
+			await sftpWriteFileAtomic(this.sftp, path, content);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (this.closed || /No response from server|Connection lost|write EPIPE|ECONNRESET|Channel closed/i.test(message)) {
+				throw unknownRemoteFileOutcome(this.facts.alias, operation, error);
+			}
+			throw error;
+		}
+	}
+
 	editOperations(): EditOperations {
 		return {
 			readFile: (path) => sftpReadFile(this.sftp, path),
 			access: (path) => sftpAccess(this.sftp, path, true),
-			writeFile: (path, content) => sftpWriteFileAtomic(this.sftp, path, content),
+			writeFile: (path, content) => this.writeSftpFile(path, content, "edit"),
 		};
 	}
 
 	writeOperations(): WriteOperations {
 		return {
-			writeFile: (path, content) => sftpWriteFileAtomic(this.sftp, path, content),
+			writeFile: (path, content) => this.writeSftpFile(path, content, "write"),
 			mkdir: (path) => sftpMkdirP(this.sftp, path),
 		};
 	}
@@ -362,13 +400,14 @@ export class SshConnection {
 	private async exec(
 		command: string,
 		cwd: string,
-		options: { onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; allowMissingExitStatus?: boolean },
+		options: { onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; allowMissingExitStatus?: boolean; fileOperation?: "read" | "write" | "edit" },
 	): Promise<{ exitCode: number | null; missingExitStatus: boolean }> {
 		if (this.closed) throw new RemoteCallError("E_CLOSED", `SSH connection is closed for ${this.facts.alias}`);
 		if (options.signal?.aborted) throw new Error("Operation aborted");
 		const completionMarker = `pi-remote-call-exit-${randomBytes(12).toString("hex")}`;
 		const channel = await openChannel(this.client, `bash -c ${shellQuote(watchdogScript(command, cwd, completionMarker))}`);
 		const marker = new ExitMarkerFilter(completionMarker);
+		const mutatingFileOperation = options.fileOperation === "write" || options.fileOperation === "edit" ? options.fileOperation : undefined;
 		const forwardStderr = (data: Buffer) => {
 			if (data.length > 0) (options.onStderr ?? options.onData)(data);
 		};
@@ -405,7 +444,9 @@ export class SshConnection {
 				if (timer) clearTimeout(timer);
 				if (forceTimer) clearTimeout(forceTimer);
 				options.signal?.removeEventListener("abort", onAbort);
-				reject(asRemoteCallError(error, "E_DISCONNECTED", `Remote command on ${this.facts.alias} failed; its outcome is unknown`));
+				reject(mutatingFileOperation
+					? unknownRemoteFileOutcome(this.facts.alias, mutatingFileOperation, error)
+					: asRemoteCallError(error, "E_DISCONNECTED", `Remote command on ${this.facts.alias} failed; its outcome is unknown`));
 			});
 			channel.once("close", () => {
 				if (settled) return;
@@ -414,12 +455,19 @@ export class SshConnection {
 				if (timer) clearTimeout(timer);
 				if (forceTimer) clearTimeout(forceTimer);
 				options.signal?.removeEventListener("abort", onAbort);
-				if (options.signal?.aborted) reject(new Error("aborted"));
-				else if (timedOut) reject(new Error(`timeout:${options.timeout}`));
-				else if (!exitSeen && marker.status !== undefined) resolve({ exitCode: marker.status, missingExitStatus: false });
+				if (options.signal?.aborted || timedOut) {
+					const cause = new Error(options.signal?.aborted ? "Operation aborted" : `timeout:${options.timeout}`);
+					if (mutatingFileOperation) reject(unknownRemoteFileOutcome(this.facts.alias, mutatingFileOperation, cause));
+					else if (options.signal?.aborted) reject(new Error("aborted"));
+					else reject(new Error(`timeout:${options.timeout}`));
+				} else if (!exitSeen && marker.status !== undefined) resolve({ exitCode: marker.status, missingExitStatus: false });
 				else if (!exitSeen && options.allowMissingExitStatus) resolve({ exitCode: null, missingExitStatus: true });
-				else if (!exitSeen) reject(new RemoteCallError("E_DISCONNECTED", `Remote command on ${this.facts.alias} ended without an exit status or completion marker; its outcome is unknown`));
-				else resolve({ exitCode, missingExitStatus: false });
+				else if (!exitSeen) {
+					const error = new RemoteCallError("E_DISCONNECTED", `Remote command on ${this.facts.alias} ended without an exit status or completion marker; its outcome is unknown`);
+					reject(mutatingFileOperation ? unknownRemoteFileOutcome(this.facts.alias, mutatingFileOperation, error) : error);
+				} else if (exitCode === null && mutatingFileOperation) {
+					reject(unknownRemoteFileOutcome(this.facts.alias, mutatingFileOperation, new Error("Remote helper terminated without a numeric exit code")));
+				} else resolve({ exitCode, missingExitStatus: false });
 			});
 		});
 	}
@@ -483,6 +531,7 @@ export class SshConnection {
 		if (this.closed) throw new RemoteCallError("E_CLOSED", `SSH connection is closed for ${this.facts.alias}`);
 		if (signal?.aborted) throw new Error("Operation aborted");
 		const helperPath = await this.preparePythonHelper();
+		if (signal?.aborted) throw new Error("Operation aborted");
 		const requestPath = posix.join("/tmp", `pi-remote-call-${process.pid}-${randomBytes(12).toString("hex")}.json`);
 		let requestCreated = false;
 		let remoteCleanup = false;
@@ -500,16 +549,26 @@ export class SshConnection {
 				onData: (data) => stdoutChunks.push(Buffer.from(data)),
 				onStderr: (data) => stderrChunks.push(Buffer.from(data)),
 				signal,
-							allowMissingExitStatus: true,
+				allowMissingExitStatus: true,
+				fileOperation: request.operation,
 			});
 			remoteCleanup = !missingExitStatus;
-			return parsePythonHelperResponse(
-				this.facts.alias,
-				Buffer.concat(stdoutChunks).toString("utf8"),
-				Buffer.concat(stderrChunks).toString("utf8"),
-				exitCode,
-							missingExitStatus,
-			);
+			try {
+				return parsePythonHelperResponse(
+					this.facts.alias,
+					Buffer.concat(stdoutChunks).toString("utf8"),
+					Buffer.concat(stderrChunks).toString("utf8"),
+					exitCode,
+					missingExitStatus,
+				);
+			} catch (error) {
+				const untrustworthy = error instanceof RemoteCallError
+					&& (error.code === "E_DISCONNECTED" || (error.code === "E_REMOTE_HELPER" && /returned invalid output/.test(error.message)));
+				if (request.operation !== "read" && untrustworthy) {
+					throw unknownRemoteFileOutcome(this.facts.alias, request.operation, error);
+				}
+				throw error;
+			}
 		} finally {
 			if (requestCreated && !remoteCleanup) await sftpUnlink(this.sftp, requestPath).catch(() => undefined);
 		}

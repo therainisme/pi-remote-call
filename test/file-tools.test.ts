@@ -73,6 +73,34 @@ test("writeRemoteFile observes an already-aborted signal without I/O", async () 
 	assert.equal(called, false);
 });
 
+test("an in-flight aborted SFTP write reports an unknown target outcome", async () => {
+	const controller = new AbortController();
+	const operations: WriteOperations = {
+		mkdir: async () => {},
+		writeFile: async () => {
+			controller.abort();
+			throw new Error("channel closed");
+		},
+	};
+	await assert.rejects(
+		writeRemoteFile("/home/alice", undefined, "a.txt", "new", operations, controller.signal, "server-a"),
+		(error: any) => error.code === "E_REMOTE_FILE_UNKNOWN"
+			&& error.outcome === "unknown"
+			&& /server-a/.test(error.message)
+			&& /Inspect the target/.test(error.hint),
+	);
+});
+
+test("an abort after a successful SFTP write does not erase the known result", async () => {
+	const controller = new AbortController();
+	const operations: WriteOperations = {
+		mkdir: async () => {},
+		writeFile: async () => controller.abort(),
+	};
+	const result = await writeRemoteFile("/home/alice", undefined, "a.txt", "new", operations, controller.signal, "server-a");
+	assert.match(result.content[0].text, /Successfully wrote/);
+});
+
 test("editRemoteFile does not serialize same-path calls", async () => {
 	let readCount = 0;
 	const releaseReads: Array<() => void> = [];

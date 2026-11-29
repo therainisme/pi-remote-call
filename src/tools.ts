@@ -10,6 +10,7 @@ import type { HostManager } from "./host-manager.ts";
 import { pythonEditFile, pythonReadFile, pythonWriteFile, supportsPythonReadRange } from "./python-files.ts";
 import { detectImageMimeType } from "./sftp.ts";
 import { resolveRemotePath } from "./remote-path.ts";
+import { ConnectionDiagnosticLog, connectionDiagnosticError } from "./diagnostics.ts";
 
 const namespace = {
 	name: "remote-call",
@@ -32,7 +33,7 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 	pi.registerTool(defineTool({
 		name: "remote_hosts",
 		label: "Remote Hosts",
-		description: "List allowlisted SSH aliases, show cached connection status, or test SSH/SFTP/Bash connectivity",
+		description: "List hosts, show cached status, or return a per-stage SSH/SFTP/Bash diagnostic report even when a connection fails",
 		promptSnippet: "List or check SSH hosts available to remote_* tools",
 		promptGuidelines: ["Use remote_hosts to discover valid host values before a remote_* call when the user has not named a configured host."],
 		parameters: Type.Object({
@@ -48,12 +49,27 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 		async execute(_id, { action, host }) {
 			if (action === "diagnose") {
 				if (!host) throw new Error("host is required when action=diagnose");
-				const connection = await manager.get(host);
-				const details = {
-					...connection.facts,
-					checks: { sshConfig: true, knownHosts: true, authentication: true, sftp: true, bash: true },
-				};
-				return textResult(JSON.stringify(details, null, 2), details);
+				const diagnostics = new ConnectionDiagnosticLog();
+				try {
+					const connection = await manager.get(host, diagnostics.observe);
+					const details = {
+						ok: true,
+						...connection.facts,
+						checks: diagnostics.checks(host, true),
+						stages: diagnostics.stages,
+					};
+					return textResult(JSON.stringify(details, null, 2), details);
+				} catch (error) {
+					diagnostics.fail(host, error);
+					const details = {
+						ok: false,
+						host,
+						checks: diagnostics.checks(host),
+						stages: diagnostics.stages,
+						error: connectionDiagnosticError(error),
+					};
+					return textResult(JSON.stringify(details, null, 2), details);
+				}
 			}
 			if (action === "status" && host) {
 				const status = manager.list().find((entry) => entry.host === host)!;
@@ -137,7 +153,7 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 			if (connection.facts.fileMode === "python") {
 				return pythonWriteFile(connection, absolutePath, content, signal, path);
 			}
-			return writeRemoteFile(connection.facts.home, cwd ?? "~", path, content, connection.writeOperations(), signal);
+			return writeRemoteFile(connection.facts.home, cwd ?? "~", path, content, connection.writeOperations(), signal, host);
 		},
 	}));
 
@@ -167,7 +183,7 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 			if (connection.facts.fileMode === "python") {
 				return pythonEditFile(connection, absolutePath, edits, signal, path);
 			}
-			return editRemoteFile(connection.facts.home, cwd ?? "~", path, edits, connection.editOperations(), signal);
+			return editRemoteFile(connection.facts.home, cwd ?? "~", path, edits, connection.editOperations(), signal, host);
 		},
 	}));
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
-import { formatPythonRead, pythonEditFile, supportsPythonReadRange } from "../src/python-files.ts";
+import { formatPythonRead, pythonEditFile, pythonWriteFile, supportsPythonReadRange } from "../src/python-files.ts";
 
 test("Python read formatting preserves native pagination notices", () => {
 	const result = formatPythonRead("/tmp/a.txt", 2, 2, {
@@ -34,6 +34,17 @@ test("Python read range support matches native streamable ranges", () => {
 	assert.equal(supportsPythonReadRange(1, 0), true);
 	assert.equal(supportsPythonReadRange(1, -1), false);
 	assert.equal(supportsPythonReadRange(1.5, 2), false);
+});
+
+test("an abort after a successful Python write does not erase the known result", async () => {
+	const controller = new AbortController();
+	const result = await pythonWriteFile({
+		runPythonFileOperation: async () => {
+			controller.abort();
+			return { path: "/tmp/a.txt" };
+		},
+	}, "/tmp/a.txt", "new", controller.signal);
+	assert.match(result.content[0].text, /Successfully wrote/);
 });
 
 test("Python edit responses keep native result details", async () => {

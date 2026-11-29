@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import { createTwoFilesPatch, FILE_HEADERS_ONLY, structuredPatch } from "diff";
 import type { EditOperations, EditToolDetails, ReadOperations, WriteOperations } from "@earendil-works/pi-coding-agent";
 import { resolveRemotePath } from "./remote-path.ts";
+import { unknownRemoteFileOutcome } from "./errors.ts";
 
 export interface ExactEdit {
 	oldText: string;
@@ -142,13 +143,18 @@ export async function writeRemoteFile(
 	content: string,
 	operations: WriteOperations,
 	signal?: AbortSignal,
+	alias?: string,
 ) {
 	const path = resolveRemotePath(home, inputPath, cwd);
 	throwIfAborted(signal);
 	await operations.mkdir(posix.dirname(path));
 	throwIfAborted(signal);
-	await operations.writeFile(path, content);
-	throwIfAborted(signal);
+	try {
+		await operations.writeFile(path, content);
+	} catch (error) {
+		if (signal?.aborted) throw unknownRemoteFileOutcome(alias, "write", error);
+		throw error;
+	}
 	return { content: [{ type: "text" as const, text: `Successfully wrote to ${inputPath}` }], details: undefined };
 }
 
@@ -159,6 +165,7 @@ export async function editRemoteFile(
 	edits: ExactEdit[],
 	operations: EditOperations,
 	signal?: AbortSignal,
+	alias?: string,
 ) {
 	if (edits.length === 0) throw new Error("Edit tool input is invalid. edits must contain at least one replacement.");
 	const path = resolveRemotePath(home, inputPath, cwd);
@@ -179,8 +186,12 @@ export async function editRemoteFile(
 	const details = generateEditDetails(inputPath, baseContent, newContent);
 	throwIfAborted(signal);
 	const finalContent = bom + (original === baseContent ? newContent : applyReplacementsToOriginal(original, replacements));
-	await operations.writeFile(path, finalContent);
-	throwIfAborted(signal);
+	try {
+		await operations.writeFile(path, finalContent);
+	} catch (error) {
+		if (signal?.aborted) throw unknownRemoteFileOutcome(alias, "edit", error);
+		throw error;
+	}
 	return {
 		content: [{ type: "text" as const, text: `Successfully replaced ${edits.length} block(s) in ${inputPath}.` }],
 		details,

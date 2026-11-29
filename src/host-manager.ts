@@ -2,6 +2,7 @@ import { assertKnownHost, type RemoteCallConfig } from "./config.ts";
 import { asRemoteCallError } from "./errors.ts";
 import { SshConnection } from "./transport.ts";
 
+import type { ConnectionDiagnosticObserver } from "./diagnostics.ts";
 interface HostEntry {
 	pending?: Promise<SshConnection>;
 	connection?: SshConnection;
@@ -35,13 +36,13 @@ export class HostManager {
 		});
 	}
 
-	async get(host: string): Promise<SshConnection> {
+	async get(host: string, observer?: ConnectionDiagnosticObserver): Promise<SshConnection> {
 		assertKnownHost(this.config, host);
 		const existing = this.entries.get(host);
 		if (existing?.connection?.isOpen) return existing.connection;
 		if (existing?.pending) return existing.pending;
 		const entry: HostEntry = {};
-		const pending = SshConnection.connect(host)
+		const pending = SshConnection.connect(host, observer)
 			.then((connection) => {
 				entry.pending = undefined;
 				if (entry.cancelled) {

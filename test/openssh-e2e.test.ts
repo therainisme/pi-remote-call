@@ -10,6 +10,7 @@ import { SshConnection } from "../src/transport.ts";
 import type { EffectiveSshConfig } from "../src/ssh-config.ts";
 import { pythonHelperCachePath } from "../src/remote-helper.ts";
 import { shellQuote } from "../src/remote-path.ts";
+import { ConnectionDiagnosticLog } from "../src/diagnostics.ts";
 
 const execFileAsync = promisify(execFile);
 const enabled = process.env.PI_REMOTE_CALL_E2E === "1" && process.platform === "linux";
@@ -103,6 +104,24 @@ async function exerciseBash(connection: SshConnection, expected: string): Promis
 	assert.equal(expected, connection.facts.alias);
 }
 
+async function usePythonFault(connection: SshConnection, root: string, name: string, source: string): Promise<void> {
+	const python = connection.facts.python;
+	assert(python);
+	const realPython = python.path;
+	const faultDirectory = join(root, `${name}-fault`);
+	await mkdir(faultDirectory, { recursive: true });
+	await writeFile(join(faultDirectory, "sitecustomize.py"), source, { mode: 0o600 });
+	const wrapper = join(root, `${name}-python.sh`);
+	await writeFile(wrapper, `#!/bin/sh\nexport PYTHONPATH=${shellQuote(faultDirectory)}\nexec ${shellQuote(realPython)} "$@"\n`, { mode: 0o700 });
+	python.path = wrapper;
+}
+
+function isUnknownFileOutcome(error: any): boolean {
+	return error.code === "E_REMOTE_FILE_UNKNOWN"
+		&& error.outcome === "unknown"
+		&& /Inspect the target file/.test(error.hint);
+}
+
 test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !enabled }, async (t) => {
 	const root = await mkdtemp(join(userInfo().homedir, ".pi-remote-call-openssh-"));
 	await chmod(root, 0o700);
@@ -185,7 +204,8 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 	};
 
 	await t.test("direct SSH preserves output, exit status, and Python file operations", async () => {
-		const connection = await SshConnection.connectResolved(targetConfig());
+		const diagnostics = new ConnectionDiagnosticLog();
+		const connection = await SshConnection.connectResolved(targetConfig(), undefined, diagnostics.observe);
 		try {
 			connection.facts.home = root;
 			await exerciseBash(connection, "target-e2e");
@@ -194,6 +214,8 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 			const result = await connection.runPythonFileOperation({ operation: "read", path: remotePath, offset: 2, limit: 1 }) as { content: string };
 			assert.equal(result.content, "beta");
 			assert.notEqual(connection.facts.helperCache, "inline");
+			assert.equal(diagnostics.checks("target-e2e").bash, true);
+			assert.equal(diagnostics.stages.find((event) => event.stage === "transport")?.transport, "direct");
 		} finally {
 			connection.close();
 		}
@@ -252,6 +274,90 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 			assert.equal(await readFile(target, "utf8"), "before\n");
 		} finally {
 			connection.close();
+		}
+	});
+
+	await t.test("SSH loss on either side of atomic rename reports an unknown write outcome", async () => {
+		for (const mode of ["before", "after"] as const) {
+			const connection = await SshConnection.connectResolved(targetConfig());
+			try {
+				connection.facts.home = root;
+				const target = join(root, `disconnect-${mode}.txt`);
+				await writeFile(target, "before\n");
+				await usePythonFault(connection, root, `disconnect-${mode}`, `import os
+import signal
+
+_real_replace = os.replace
+
+def _parent(pid):
+    with open("/proc/%d/stat" % pid, "r") as source:
+        data = source.read()
+    return int(data[data.rfind(") ") + 2:].split()[1])
+
+def _kill_session():
+    pid = os.getpid()
+    for _ in range(8):
+        pid = _parent(pid)
+        with open("/proc/%d/comm" % pid, "r") as source:
+            name = source.read().strip()
+        if name == "sshd":
+            os.kill(pid, signal.SIGKILL)
+            return
+    raise RuntimeError("Could not find the OpenSSH session")
+
+def _replace(source, target):
+    if ${mode === "after" ? "True" : "False"}:
+        _real_replace(source, target)
+    _kill_session()
+    os._exit(90)
+
+os.replace = _replace
+`);
+				await assert.rejects(
+					connection.runPythonFileOperation({ operation: "write", path: target, content: "after\n" }),
+					isUnknownFileOutcome,
+				);
+				assert.equal(await readFile(target, "utf8"), mode === "after" ? "after\n" : "before\n");
+			} finally {
+				connection.close();
+			}
+		}
+	});
+
+	await t.test("cancelling on either side of atomic rename reports an unknown write outcome", async () => {
+		for (const mode of ["before", "after"] as const) {
+			const connection = await SshConnection.connectResolved(targetConfig());
+			const controller = new AbortController();
+			let pending: Promise<unknown> | undefined;
+			try {
+				connection.facts.home = root;
+				const target = join(root, `cancel-write-${mode}.txt`);
+				const marker = join(root, `cancel-write-${mode}.ready`);
+				await writeFile(target, "before\n");
+				await usePythonFault(connection, root, `cancel-write-${mode}`, `import os
+import time
+
+_real_replace = os.replace
+
+def _replace(source, target):
+    if ${mode === "after" ? "True" : "False"}:
+        _real_replace(source, target)
+    with open(${JSON.stringify(marker)}, "w") as output:
+        output.write("ready")
+    time.sleep(30)
+
+os.replace = _replace
+`);
+				pending = connection.runPythonFileOperation({ operation: "write", path: target, content: "after\n" }, controller.signal);
+				await waitForFile(marker);
+				controller.abort();
+				await assert.rejects(pending, isUnknownFileOutcome);
+				assert.equal(await readFile(target, "utf8"), mode === "after" ? "after\n" : "before\n");
+			} finally {
+				controller.abort();
+				await pending?.catch(() => undefined);
+				connection.close();
+			}
 		}
 	});
 
