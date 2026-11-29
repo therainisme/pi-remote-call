@@ -216,12 +216,14 @@ async function connectClient(
 		);
 	}
 	const hostKeyAlgorithms = selectServerHostKeyAlgorithms(config);
+	let transportDescription = via ? `ProxyJump forwarding for ${config.alias}` : `SSH transport for ${config.alias}`;
 	const parents: Client[] = [];
 	try {
 		// A socket supplied by an explicit ProxyJump list defines this hop's route.
 		// Do not apply the hop's own proxy configuration a second time.
 		let socketFactory = via;
 		if (!socketFactory && config.proxyJump) {
+			transportDescription = `ProxyJump transport for ${config.alias}`;
 			const specifications = config.proxyJump.split(",").map((value) => value.trim()).filter(Boolean);
 			if (specifications.length === 0) throw new RemoteCallError("E_SSH_CONFIG", `ProxyJump is empty for ${config.alias}`);
 			let previous: Client | undefined;
@@ -237,6 +239,7 @@ async function connectClient(
 			const jump = previous;
 			socketFactory = () => forwardOut(jump, config.host, config.port);
 		} else if (!socketFactory && config.proxyCommand) {
+			transportDescription = `ProxyCommand transport for ${config.alias}`;
 			socketFactory = async () => openProxyCommand(config);
 		}
 		const knownHosts = await loadKnownHostEntries(config);
@@ -270,7 +273,7 @@ async function connectClient(
 				{ cause: lastError },
 			);
 		}
-		throw asRemoteCallError(lastError, "E_CONNECT", `Cannot establish an SSH transport for ${config.alias}`);
+		throw asRemoteCallError(lastError, "E_CONNECT", `Cannot establish ${transportDescription}`);
 	} catch (error) {
 		closeClients(parents);
 		throw error;
