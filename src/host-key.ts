@@ -35,6 +35,7 @@ export function selectServerHostKeyAlgorithms(config: EffectiveSshConfig): Serve
 	}
 	return selected;
 }
+
 export function parseKnownHosts(output: string): KnownHostEntry[] {
 	const entries: KnownHostEntry[] = [];
 	for (const rawLine of output.split(/\r?\n/)) {
@@ -59,7 +60,7 @@ async function lookupKnownHosts(target: string, file: string): Promise<KnownHost
 	return new Promise((resolve, reject) => {
 		execFile("ssh-keygen", ["-F", target, "-f", file], { timeout: 10_000, windowsHide: true }, (error, stdout) => {
 			const exitCode = error ? (error as unknown as { code?: unknown }).code : undefined;
-		if (error && exitCode !== 1 && exitCode !== "1") {
+			if (error && exitCode !== 1 && exitCode !== "1") {
 				// A missing known_hosts file is equivalent to no matching entries.
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") return resolve([]);
 				return reject(error);

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.3 - Unreleased
+
+### Security
+
+- Apply the effective OpenSSH `HostKeyAlgorithms` allowlist to every SSH hop. Configuration with no supported host-key algorithm fails closed instead of silently widening policy.
+- Refuse non-`none` `RevokedHostKeys`/KRL configuration before DNS, known-hosts lookup, authentication, or proxy setup; full KRL evaluation remains unsupported. Existing `@revoked` known-hosts entries are still enforced.
+
+### Fixed
+
+- Preserve network, timeout, proxy, and authentication error categories instead of reporting every failed connection as `E_AUTH`.
+- Absorb repeated SSH errors while a failed handshake is being cleaned up, and retain the active ProxyJump/ProxyCommand context in diagnostics.
+- Treat numeric exit status 1 from `ssh-keygen -F` as no known-hosts match on all supported platforms.
+- Report a sanitized `helperCacheError` stage and reason when cache initialization falls back to the inline helper.
+
+### Tests
+
+- Add real OpenSSH coverage for session loss without exit status, cancellation and remote process-group cleanup, corrupted helper caches, inline-cache fallback diagnostics, and injected `fsync` failure without target modification.
+
 ## 0.3.2 - 2026-11-28
 
 ### Added

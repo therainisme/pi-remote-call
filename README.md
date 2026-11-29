@@ -49,7 +49,7 @@ Create `~/.pi/agent/pi-remote-call.json`:
 }
 ```
 
-Only aliases in `hosts[]` can be used. User, hostname, port, identity files, agent, `HostKeyAlias`, and known-hosts paths come from the existing OpenSSH configuration via `ssh -G <alias>`; secrets and connection fields are not duplicated into this file.
+Only aliases in `hosts[]` can be used. User, hostname, port, identity files, agent, `HostKeyAlias`, `HostKeyAlgorithms`, and known-hosts paths come from the existing OpenSSH configuration via `ssh -G <alias>`; secrets and connection fields are not duplicated into this file.
 
 Set `PI_REMOTE_CALL_CONFIG` to use a different local config path.
 
@@ -64,7 +64,7 @@ Each new connection probes for Python 3 and reports `fileMode` in host status an
 
 Python is never installed by this extension. The helper runs without a daemon, remote Pi, Node.js, or MCP server. Its source is cached at `~/.pi/agent/cache/pi-remote-call/helper-v1-<sha256>.py`; the directory is mode `0700` and the helper is `0600`. Each connection verifies the regular file, size, and SHA-256 before its first cached operation, and concurrent callers share that initialization. Cache installation uses a temporary file, `fsync`, and atomic rename. Old versions are not deleted automatically.
 
-If the cache cannot be prepared, the helper source is sent inline instead. Fallback is selected before an operation starts: a Python operation that fails is never replayed through SFTP. Host status reports `helperCache` as `installed`, `hit`, or `inline` after initialization.
+If the cache cannot be prepared, the helper source is sent inline instead. Fallback is selected before an operation starts: a Python operation that fails is never replayed through SFTP. Host status reports `helperCache` as `installed`, `hit`, or `inline` after initialization. Inline fallback also exposes a sanitized `helperCacheError` with the failed stage and reason.
 
 ## Tools
 
@@ -150,6 +150,7 @@ Connections also close during Pi session shutdown. A later call reconnects on de
 ## Failure behavior
 
 - Unknown or changed host keys fail. The extension never disables host-key checks or automatically trusts a new key.
+- Effective `HostKeyAlgorithms` are enforced on every hop. If no configured algorithm is supported by the transport, the connection fails closed. Non-`none` `RevokedHostKeys`/KRL configuration is also refused before connection setup because full KRL evaluation is not implemented; `@revoked` known-hosts entries remain supported.
 - Passwords, private-key passphrases, interactive 2FA, and keyboard-interactive authentication are not requested. Fix `ssh <alias>` so it works noninteractively first.
 - A failed command or write is not automatically replayed after reconnecting.
 - Bash commands use a random stderr completion marker to recover the real exit code if SSH omits `exit-status`. If both are absent, the outcome remains unknown. A Python helper success is accepted without either status only when its complete JSON envelope contains `result`; writes are never replayed.
@@ -164,7 +165,7 @@ Connections also close during Pi session shutdown. A later call reconnects on de
 - Remote paths use POSIX `/`. Local Windows is supported. However, when Pi runs on Windows, `remote_read` cannot address a remote POSIX file name containing a literal backslash (`\`), because Pi's native read parser treats it as a path separator. Normal `/` paths and the other remote tools are unaffected.
 - No interactive terminal, port forwarding, remote Pi worker, or separate search tool. Use `remote_bash` with existing remote tools such as `rg` for search.
 - SFTP compatibility mode retains 0.1.1 behavior, including whole-file network reads and whole-file edit download/upload. Use Python mode for large remote text files.
-- Python edit loads file content into remote memory; read is line-streamed. Atomic rename reduces partial-file writes but cannot eliminate the small check/rename race or make a disconnected operation's outcome certain.
+- Python edit loads file content into remote memory. Read retains only the requested lines but scans to EOF for exact `totalFileLines`, matching Pi's native read behavior. Atomic rename reduces partial-file writes but cannot eliminate the small check/rename race or make a disconnected operation's outcome certain.
 - Python mode refuses hard-linked files, special mode bits, and metadata it cannot preserve. SFTP mode has the original 0.1.1 metadata and race limitations.
 
 ## Development
@@ -176,7 +177,7 @@ npm run check
 
 `npm run check` typechecks, builds, and runs unit/integration tests. It does not open SSH connections unless `PI_REMOTE_CALL_E2E=1` is explicitly set on Linux.
 
-Helper integration tests run when `python3` is available. Set `PI_REMOTE_CALL_PYTHON` to select a specific local interpreter; CI provisions Python explicitly. Ordinary local tests do not open SSH connections. Ubuntu CI additionally installs OpenSSH server and sets `PI_REMOTE_CALL_E2E=1` to run direct, ProxyJump, ProxyCommand, file-operation, and host-key diagnostics against temporary local `sshd` instances with generated keys and random ports.
+Helper integration tests run when `python3` is available. Set `PI_REMOTE_CALL_PYTHON` to select a specific local interpreter; CI provisions Python explicitly. Ordinary local tests do not open SSH connections. Ubuntu CI additionally installs OpenSSH server and sets `PI_REMOTE_CALL_E2E=1` to run direct, ProxyJump, ProxyCommand, file-operation, host-key diagnostics, session loss, cancellation, cache corruption/fallback, and injected `fsync` failure against temporary local `sshd` instances with generated keys and random ports.
 
 Package layout:
 
