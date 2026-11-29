@@ -80,6 +80,22 @@ async function sftpFsyncFile(sftp: SFTPWrapper, path: string): Promise<void> {
 	}
 }
 
+export async function sftpWriteNewFile(sftp: SFTPWrapper, path: string, content: string): Promise<void> {
+	let created = false;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			const stream = sftp.createWriteStream(path, { flags: "wx", mode: 0o600 });
+			stream.once("open", () => (created = true));
+			stream.once("error", reject);
+			stream.once("close", resolve);
+			stream.end(content, "utf8");
+		});
+	} catch (error) {
+		if (created) await sftpUnlink(sftp, path).catch(() => undefined);
+		throw error;
+	}
+}
+
 export async function sftpWriteFileAtomic(sftp: SFTPWrapper, path: string, content: string, durable = false): Promise<void> {
 	const stats = await sftpStat(sftp, path).catch(() => undefined);
 	const temporary = posix.join(

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1 - 2026-11-28
+
+### Changed
+
+- Python helper requests now use exclusive direct writes (`wx`, mode `0600`), removing redundant request-file stat and rename round trips.
+- Successful helper commands clean up their request file in the same remote command while preserving the helper exit status. Interrupted setup or execution retains best-effort SFTP cleanup.
+
+### Performance
+
+- Real SSH benchmarks measured 25–34% lower small-file cached-read p50 latency and 28–38% lower large-file ranged-read p50 latency.
+
 ## 0.3.0 - 2026-11-28
 
 ### Added

@@ -20,6 +20,7 @@ import {
 	sftpSetStat,
 	sftpUnlink,
 	sftpWriteFileAtomic,
+	sftpWriteNewFile,
 } from "./sftp.ts";
 
 export interface RemoteHostFacts {
@@ -363,19 +364,24 @@ export class SshConnection {
 		if (signal?.aborted) throw new Error("Operation aborted");
 		const helperPath = await this.preparePythonHelper();
 		const requestPath = posix.join("/tmp", `pi-remote-call-${process.pid}-${randomBytes(12).toString("hex")}.json`);
+		let requestCreated = false;
+		let remoteCleanup = false;
 		try {
-			await sftpWriteFileAtomic(this.sftp, requestPath, JSON.stringify(request));
+			await sftpWriteNewFile(this.sftp, requestPath, JSON.stringify(request));
+			requestCreated = true;
 			if (signal?.aborted) throw new Error("Operation aborted");
 			const stdoutChunks: Buffer[] = [];
 			const stderrChunks: Buffer[] = [];
-			const command = helperPath
+			const helperCommand = helperPath
 				? `${shellQuote(python.path)} ${shellQuote(helperPath)} ${shellQuote(requestPath)}`
 				: `${shellQuote(python.path)} -c ${shellQuote(PYTHON_HELPER_SOURCE)} ${shellQuote(requestPath)}`;
+			const command = `${helperCommand}; helper_status=$?; rm -f -- ${shellQuote(requestPath)}; exit "$helper_status"`;
 			const { exitCode } = await this.exec(command, this.facts.home, {
 				onData: (data) => stdoutChunks.push(Buffer.from(data)),
 				onStderr: (data) => stderrChunks.push(Buffer.from(data)),
 				signal,
 			});
+			remoteCleanup = true;
 			return parsePythonHelperResponse(
 				this.facts.alias,
 				Buffer.concat(stdoutChunks).toString("utf8"),
@@ -383,7 +389,7 @@ export class SshConnection {
 				exitCode,
 			);
 		} finally {
-			await sftpUnlink(this.sftp, requestPath).catch(() => undefined);
+			if (requestCreated && !remoteCleanup) await sftpUnlink(this.sftp, requestPath).catch(() => undefined);
 		}
 	}
 
