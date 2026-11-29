@@ -58,7 +58,8 @@ async function lookupKnownHosts(target: string, file: string): Promise<KnownHost
 	if (!existsSync(file)) return [];
 	return new Promise((resolve, reject) => {
 		execFile("ssh-keygen", ["-F", target, "-f", file], { timeout: 10_000, windowsHide: true }, (error, stdout) => {
-			if (error && (error as NodeJS.ErrnoException).code !== "1") {
+			const exitCode = error ? (error as unknown as { code?: unknown }).code : undefined;
+		if (error && exitCode !== 1 && exitCode !== "1") {
 				// A missing known_hosts file is equivalent to no matching entries.
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") return resolve([]);
 				return reject(error);

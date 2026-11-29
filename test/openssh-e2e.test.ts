@@ -342,8 +342,10 @@ socket.once("error", (error) => { console.error(error.message); process.exitCode
 
 	await t.test("network, proxy, and authentication failures retain distinct diagnostics", async () => {
 		const unusedPort = await freePort();
+		const networkKnownHosts = join(root, "network_known_hosts");
+		await writeFile(networkKnownHosts, `[127.0.0.1]:${unusedPort} ${targetPublic}\n`, { mode: 0o600 });
 		await assert.rejects(
-			SshConnection.connectResolved(targetConfig({ port: unusedPort })),
+			SshConnection.connectResolved(targetConfig({ port: unusedPort, knownHostsFiles: [networkKnownHosts] })),
 			(error: any) => error.code === "E_CONNECT" && !/authentication failed/.test(error.message),
 		);
 		await assert.rejects(

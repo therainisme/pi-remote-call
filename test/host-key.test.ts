@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { parseKnownHosts, selectServerHostKeyAlgorithms, verifyKnownHostKey } from "../src/host-key.ts";
+import { loadKnownHostEntries, parseKnownHosts, selectServerHostKeyAlgorithms, verifyKnownHostKey } from "../src/host-key.ts";
 import type { EffectiveSshConfig } from "../src/ssh-config.ts";
 
 const config: EffectiveSshConfig = {
@@ -73,4 +76,16 @@ test("host key algorithm selection rejects a configuration with no usable transp
 		() => selectServerHostKeyAlgorithms({ ...config, hostKeyAlgorithms: ["ssh-ed25519-cert-v01@openssh.com"] }),
 		(error: any) => error.code === "E_UNSUPPORTED_SSH_OPTION" && /None of the HostKeyAlgorithms/.test(error.message),
 	);
+});
+
+test("known-host lookup treats ssh-keygen exit status 1 as no matching entry", async () => {
+	const root = await mkdtemp(join(tmpdir(), "pi-remote-call-known-hosts-"));
+	try {
+		const file = join(root, "known_hosts");
+		await writeFile(file, `other.example ssh-ed25519 ${key.toString("base64")}\n`);
+		const entries = await loadKnownHostEntries({ ...config, host: "missing.example", knownHostsFiles: [file] });
+		assert.deepEqual(entries, []);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
 });
