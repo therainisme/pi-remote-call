@@ -5,6 +5,7 @@ export function parsePythonHelperResponse(
 	stdout: string,
 	stderr: string,
 	exitCode: number | null,
+	missingExitStatus = false,
 ): unknown {
 	const output = stdout.trim();
 	const diagnostic = stderr.trim().slice(0, 2000);
@@ -12,6 +13,9 @@ export function parsePythonHelperResponse(
 	try {
 		envelope = JSON.parse(output) as typeof envelope;
 	} catch (error) {
+		if (missingExitStatus) {
+			throw new RemoteCallError("E_DISCONNECTED", `Python helper on ${alias} ended without an exit status and returned an incomplete JSON response; its outcome is unknown`, undefined, { cause: error });
+		}
 		throw new RemoteCallError(
 			"E_REMOTE_HELPER",
 			`Python helper on ${alias} returned invalid output (exit ${exitCode}): ${output.slice(0, 2000)}${diagnostic ? `\nRemote stderr: ${diagnostic}` : ""}`,
@@ -19,7 +23,7 @@ export function parsePythonHelperResponse(
 			{ cause: error },
 		);
 	}
-	if (envelope.ok === true && exitCode === 0) return envelope.result;
+	if (envelope.ok === true && (exitCode === 0 || missingExitStatus)) return envelope.result;
 	const code = typeof envelope.error?.code === "string" ? envelope.error.code : "E_REMOTE_HELPER";
 	const message = typeof envelope.error?.message === "string"
 		? envelope.error.message

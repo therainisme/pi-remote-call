@@ -18,20 +18,20 @@ Remote machine:
 - `sshd`, Bash, and SFTP already enabled
 - Optional but recommended: `python3` 3.8+ for remote-side text reads and edits. No pip packages are needed.
 - Without Python, text tools retain the SFTP behavior from version 0.1.1.
-- Standard `hostname`, `id`, `uname`, `kill`, and `sleep` commands
+- Standard `hostname`, `id`, `uname`, `kill`, `sleep`, and `rm` commands
 
 ## Install
 
 ### npm
 
 ```sh
-pi install npm:pi-remote-call@0.3.1
+pi install npm:pi-remote-call@0.3.2
 ```
 
 ### GitHub
 
 ```sh
-pi install git:github.com/therainisme/pi-remote-call@v0.3.1
+pi install git:github.com/therainisme/pi-remote-call@v0.3.2
 ```
 
 ### Local directory
@@ -158,8 +158,8 @@ Connections also close during Pi session shutdown. A later call reconnects on de
 
 ## Limitations
 
-- Direct SSH aliases only. `ProxyJump` and `ProxyCommand` return an explicit unsupported-option error.
-- Standard `known_hosts` public keys are supported; CA-based `@cert-authority` trust is not implemented.
+- `ProxyJump` (including comma-separated hops) and `ProxyCommand` are supported. Every SSH hop requires noninteractive authentication and its own verified `known_hosts` entry. ProxyCommand supports `%h`, `%p`, `%r`, `%n`, and `%%` expansion.
+- Standard `known_hosts` public keys are supported. CA-based `@cert-authority` trust fails explicitly: the current `ssh2` transport cannot verify certificate host-key handshakes. It must not be bypassed with a plain-key assumption.
 - Remote targets are Linux/Bash systems, not Windows shells.
 - Remote paths use POSIX `/`. Local Windows is supported. However, when Pi runs on Windows, `remote_read` cannot address a remote POSIX file name containing a literal backslash (`\`), because Pi's native read parser treats it as a path separator. Normal `/` paths and the other remote tools are unaffected.
 - No interactive terminal, port forwarding, remote Pi worker, or separate search tool. Use `remote_bash` with existing remote tools such as `rg` for search.
@@ -174,9 +174,9 @@ npm install
 npm run check
 ```
 
-`npm run check` typechecks, builds, and runs unit/integration tests without opening SSH connections.
+`npm run check` typechecks, builds, and runs unit/integration tests. It does not open SSH connections unless `PI_REMOTE_CALL_E2E=1` is explicitly set on Linux.
 
-Helper integration tests run when `python3` is available. Set `PI_REMOTE_CALL_PYTHON` to select a specific local interpreter; CI provisions Python explicitly. Tests use temporary local files and do not open SSH connections.
+Helper integration tests run when `python3` is available. Set `PI_REMOTE_CALL_PYTHON` to select a specific local interpreter; CI provisions Python explicitly. Ordinary local tests do not open SSH connections. Ubuntu CI additionally installs OpenSSH server and sets `PI_REMOTE_CALL_E2E=1` to run direct, ProxyJump, ProxyCommand, file-operation, and host-key diagnostics against temporary local `sshd` instances with generated keys and random ports.
 
 Package layout:
 
@@ -192,6 +192,8 @@ src/python-files.ts    Python result validation and native read formatting
 src/remote_helper.py   one-shot remote text read/write/edit helper
 src/remote-helper.ts   helper source identity and versioned cache path
 src/python-protocol.ts helper stdout/stderr and JSON response handling
+src/exit-marker.ts   streaming watchdog completion-marker recovery
+src/proxy.ts         ProxyJump destinations and ProxyCommand streams
 ```
 
 MIT

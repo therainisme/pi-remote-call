@@ -27,4 +27,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: npm ci
+      - name: Install OpenSSH server for real transport tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openssh-server
       - run: npm run check
+        env:
+          PI_REMOTE_CALL_E2E: ${{ runner.os == 'Linux' && '1' || '0' }}
+          PI_REMOTE_CALL_SSHD: /usr/sbin/sshd

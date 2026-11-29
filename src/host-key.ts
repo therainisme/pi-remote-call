@@ -6,6 +6,7 @@ import { RemoteCallError } from "./errors.ts";
 export interface KnownHostEntry {
 	key: string;
 	revoked: boolean;
+	certAuthority?: boolean;
 }
 
 export function parseKnownHosts(output: string): KnownHostEntry[] {
@@ -14,11 +15,12 @@ export function parseKnownHosts(output: string): KnownHostEntry[] {
 		const line = rawLine.trim();
 		if (!line || line.startsWith("#")) continue;
 		const revoked = line.startsWith("@revoked ");
-		if (line.startsWith("@") && !revoked) continue;
+		const certAuthority = line.startsWith("@cert-authority ");
+		if (line.startsWith("@") && !revoked && !certAuthority) continue;
 		const fields = line.split(/\s+/);
 		for (let i = 0; i < fields.length - 1; i++) {
 			if (/^(?:ssh|ecdsa|sk)-/.test(fields[i]) && /^[A-Za-z0-9+/]+={0,3}$/.test(fields[i + 1])) {
-				entries.push({ key: fields[i + 1], revoked });
+				entries.push({ key: fields[i + 1], revoked, ...(certAuthority ? { certAuthority: true } : {}) });
 				break;
 			}
 		}
@@ -58,16 +60,23 @@ export async function loadKnownHostEntries(config: EffectiveSshConfig): Promise<
 			}
 		}
 	}
-	return [...new Map(entries.map((entry) => [`${entry.revoked}:${entry.key}`, entry])).values()];
+	return [...new Map(entries.map((entry) => [`${entry.revoked}:${entry.certAuthority}:${entry.key}`, entry])).values()];
 }
 
 export function verifyKnownHostKey(config: EffectiveSshConfig, entries: KnownHostEntry[], key: Buffer): void {
 	const encoded = key.toString("base64");
-	const matches = entries.filter((entry) => entry.key === encoded);
+	const matches = entries.filter((entry) => !entry.certAuthority && entry.key === encoded);
 	if (matches.some((entry) => entry.revoked)) {
 		throw new RemoteCallError("E_HOST_KEY_CHANGED", `The host key for ${config.alias} is revoked`);
 	}
 	if (matches.length > 0) return;
+	if (entries.some((entry) => entry.certAuthority)) {
+		throw new RemoteCallError(
+			"E_UNSUPPORTED_SSH_OPTION",
+			`${config.alias} uses a CA host certificate, which the ssh2 transport cannot verify during its handshake`,
+			"Use a plain verified host key for this alias; do not bypass host-key verification",
+		);
+	}
 	if (entries.length > 0) {
 		throw new RemoteCallError(
 			"E_HOST_KEY_CHANGED",

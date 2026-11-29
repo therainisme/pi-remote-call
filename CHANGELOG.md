@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.2 - 2026-11-28
+
+### Added
+
+- ProxyJump and ProxyCommand transports with per-hop noninteractive authentication and strict known_hosts verification.
+- Real OpenSSH CI coverage using temporary direct and jump servers, generated credentials, random ports, file operations, and proxy paths.
+
+### Changed
+
+- Watchdog commands emit a random completion marker so a missing SSH exit-status no longer hides the real command exit code. Ordinary stderr remains streamed without protocol bytes.
+- A complete helper success response can establish the outcome when both SSH exit-status and the marker are absent; incomplete output remains an unknown outcome and writes are never replayed.
+- CA-only `@cert-authority` trust now fails explicitly because `ssh2` cannot verify certificate host-key handshakes; this release does not claim CA support.
+
 ## 0.3.1 - 2026-11-28
 
 ### Changed

@@ -1,13 +1,16 @@
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { posix } from "node:path";
+import type { Duplex } from "node:stream";
 import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from "ssh2";
 import type { BashOperations, EditOperations, ReadOperations, WriteOperations } from "@earendil-works/pi-coding-agent";
 import { asRemoteCallError, RemoteCallError } from "./errors.ts";
+import { ExitMarkerFilter } from "./exit-marker.ts";
 import { loadKnownHostEntries, verifyKnownHostKey, type KnownHostEntry } from "./host-key.ts";
 import type { PythonFileRequest } from "./python-files.ts";
 import { PYTHON_HELPER_BYTES, PYTHON_HELPER_SHA256, PYTHON_HELPER_SOURCE, pythonHelperCachePath } from "./remote-helper.ts";
 import { parsePythonHelperResponse } from "./python-protocol.ts";
+import { openProxyCommand, parseProxyJumpDestination } from "./proxy.ts";
 import { remoteCommandScript, shellQuote } from "./remote-path.ts";
 import { resolveSshConfig, type EffectiveSshConfig } from "./ssh-config.ts";
 import {
@@ -38,7 +41,7 @@ type AuthAttempt =
 	| { kind: "agent"; agent: string; label: string }
 	| { kind: "privateKey"; privateKey: Buffer; label: string };
 
-export function watchdogScript(command: string, cwd: string): string {
+export function watchdogScript(command: string, cwd: string, completionMarker?: string): string {
 	return `set -m
 ${remoteCommandScript(`bash -c ${shellQuote(command)} </dev/null &`, cwd)}
 command_pid=$!
@@ -54,7 +57,7 @@ wait "$command_pid"
 status=$?
 disown %2 2>/dev/null
 kill "$watchdog_pid" 2>/dev/null
-exit "$status"
+${completionMarker ? `printf '\\n%s:%s\\n' ${shellQuote(completionMarker)} "$status" >&2\n` : ""}exit "$status"
 `;
 }
 
@@ -102,6 +105,7 @@ async function connectWithAttempt(
 	config: EffectiveSshConfig,
 	knownHosts: KnownHostEntry[],
 	attempt: AuthAttempt,
+	sock?: Duplex,
 ): Promise<Client> {
 	return new Promise((resolve, reject) => {
 		const client = new Client();
@@ -125,10 +129,12 @@ async function connectWithAttempt(
 				}
 			},
 		};
+		if (sock) options.sock = sock;
 		if (attempt.kind === "agent") options.agent = attempt.agent;
 		else options.privateKey = attempt.privateKey;
 		const onError = (error: Error) => {
 			client.end();
+			sock?.destroy();
 			if (hostKeyError) return reject(hostKeyError);
 			reject(error);
 		};
@@ -157,6 +163,92 @@ async function authAttempts(config: EffectiveSshConfig): Promise<AuthAttempt[]> 
 	return attempts;
 }
 
+export type SshConfigResolver = (specification: string) => Promise<EffectiveSshConfig>;
+
+interface ClientTransport {
+	client: Client;
+	parents: Client[];
+}
+
+function closeClients(clients: Client[]): void {
+	for (let index = clients.length - 1; index >= 0; index -= 1) clients[index].end();
+}
+
+async function defaultJumpResolver(specification: string): Promise<EffectiveSshConfig> {
+	return resolveSshConfig(specification, parseProxyJumpDestination(specification));
+}
+
+function forwardOut(client: Client, host: string, port: number): Promise<ClientChannel> {
+	return new Promise((resolve, reject) => {
+		client.forwardOut("127.0.0.1", 0, host, port, (error, channel) => (error ? reject(error) : resolve(channel)));
+	});
+}
+
+async function connectClient(
+	config: EffectiveSshConfig,
+	resolver: SshConfigResolver,
+	stack: string[] = [],
+): Promise<ClientTransport> {
+	if (stack.includes(config.alias)) throw new RemoteCallError("E_SSH_CONFIG", `ProxyJump cycle detected at ${config.alias}`);
+	if (config.proxyJump && config.proxyCommand) {
+		throw new RemoteCallError("E_SSH_CONFIG", `${config.alias} has both ProxyJump and ProxyCommand; use one proxy method`);
+	}
+	const parents: Client[] = [];
+	try {
+		let socketFactory: (() => Promise<Duplex>) | undefined;
+		if (config.proxyJump) {
+			const specifications = config.proxyJump.split(",").map((value) => value.trim()).filter(Boolean);
+			if (specifications.length === 0) throw new RemoteCallError("E_SSH_CONFIG", `ProxyJump is empty for ${config.alias}`);
+			let previous: Client | undefined;
+			for (const specification of specifications) {
+				const jumpConfig = await resolver(specification);
+				const jump = await connectClient(jumpConfig, resolver, [...stack, config.alias]);
+				parents.push(...jump.parents, jump.client);
+				previous = jump.client;
+			}
+			if (!previous) throw new RemoteCallError("E_SSH_CONFIG", `ProxyJump is empty for ${config.alias}`);
+			const jump = previous;
+			socketFactory = () => forwardOut(jump, config.host, config.port);
+		} else if (config.proxyCommand) {
+			socketFactory = async () => openProxyCommand(config);
+		}
+		const knownHosts = await loadKnownHostEntries(config);
+		if (knownHosts.some((entry) => entry.certAuthority) && !knownHosts.some((entry) => !entry.certAuthority)) {
+			throw new RemoteCallError(
+				"E_UNSUPPORTED_SSH_OPTION",
+				`${config.alias} uses CA host certificates, which the ssh2 transport cannot verify during its handshake`,
+				"Use a plain verified host key for this alias; do not bypass host-key verification",
+			);
+		}
+		const attempts = await authAttempts(config);
+		if (attempts.length === 0) {
+			throw new RemoteCallError("E_AUTH", `No local ssh-agent or readable private key found for ${config.alias}`, `Run: ssh ${config.alias}`);
+		}
+		let lastError: unknown;
+		for (const attempt of attempts) {
+			let sock: Duplex | undefined;
+			try {
+				sock = socketFactory ? await socketFactory() : undefined;
+				const client = await connectWithAttempt(config, knownHosts, attempt, sock);
+				return { client, parents };
+			} catch (error) {
+				sock?.destroy();
+				lastError = error;
+				if (error instanceof RemoteCallError && (error.code.startsWith("E_HOST_KEY") || error.code === "E_UNSUPPORTED_SSH_OPTION")) throw error;
+			}
+		}
+		throw new RemoteCallError(
+			"E_AUTH",
+			`Non-interactive SSH authentication failed for ${config.alias}`,
+			`Make ssh ${config.alias} work without a password or passphrase, then retry. Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+			{ cause: lastError },
+		);
+	} catch (error) {
+		closeClients(parents);
+		throw error;
+	}
+}
+
 export class SshConnection {
 	readonly facts: RemoteHostFacts;
 	onClose?: () => void;
@@ -167,57 +259,35 @@ export class SshConnection {
 		readonly client: Client,
 		readonly sftp: SFTPWrapper,
 		facts: RemoteHostFacts,
+		readonly parentClients: Client[] = [],
 	) {
 		this.facts = facts;
 		client.on("error", () => undefined);
 		client.once("close", () => {
 			this.closed = true;
+			closeClients(parentClients);
 			this.onClose?.();
 		});
 	}
 
 	static async connect(alias: string): Promise<SshConnection> {
-		const config = await resolveSshConfig(alias);
-		if (config.proxyJump || config.proxyCommand) {
-			throw new RemoteCallError(
-				"E_UNSUPPORTED_SSH_OPTION",
-				`${alias} uses ProxyJump or ProxyCommand, which is not implemented in this version`,
-				"Use a direct SSH alias for this host",
+		return this.connectResolved(await resolveSshConfig(alias), defaultJumpResolver);
+	}
+
+	static async connectResolved(config: EffectiveSshConfig, resolver: SshConfigResolver = defaultJumpResolver): Promise<SshConnection> {
+		const { client, parents } = await connectClient(config, resolver);
+		try {
+			const sftp = await new Promise<SFTPWrapper>((resolve, reject) =>
+				client.sftp((error, value) => (error ? reject(error) : resolve(value))),
 			);
+			const home = await sftpRealpath(sftp, ".");
+			const facts = await probeHost(client, config.alias, home);
+			return new SshConnection(client, sftp, facts, parents);
+		} catch (error) {
+			client.end();
+			closeClients(parents);
+			throw asRemoteCallError(error, "E_CONNECT", `SSH connected to ${config.alias}, but SFTP/Bash initialization failed`);
 		}
-		const knownHosts = await loadKnownHostEntries(config);
-		const attempts = await authAttempts(config);
-		if (attempts.length === 0) {
-			throw new RemoteCallError("E_AUTH", `No local ssh-agent or readable private key found for ${alias}`, `Run: ssh ${alias}`);
-		}
-		let lastError: unknown;
-		for (const attempt of attempts) {
-			let client: Client;
-			try {
-				client = await connectWithAttempt(config, knownHosts, attempt);
-			} catch (error) {
-				lastError = error;
-				if (error instanceof RemoteCallError && error.code.startsWith("E_HOST_KEY")) throw error;
-				continue;
-			}
-			try {
-				const sftp = await new Promise<SFTPWrapper>((resolve, reject) =>
-					client.sftp((error, value) => (error ? reject(error) : resolve(value))),
-				);
-				const home = await sftpRealpath(sftp, ".");
-				const facts = await probeHost(client, alias, home);
-				return new SshConnection(client, sftp, facts);
-			} catch (error) {
-				client.end();
-				throw asRemoteCallError(error, "E_CONNECT", `SSH connected to ${alias}, but SFTP/Bash initialization failed`);
-			}
-		}
-		throw new RemoteCallError(
-			"E_AUTH",
-			`Non-interactive SSH authentication failed for ${alias}`,
-			`Make ssh ${alias} work without a password or passphrase, then retry. Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
-			{ cause: lastError },
-		);
 	}
 
 	get isOpen(): boolean {
@@ -261,11 +331,16 @@ export class SshConnection {
 	private async exec(
 		command: string,
 		cwd: string,
-		options: { onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeout?: number },
-	): Promise<{ exitCode: number | null }> {
+		options: { onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; allowMissingExitStatus?: boolean },
+	): Promise<{ exitCode: number | null; missingExitStatus: boolean }> {
 		if (this.closed) throw new RemoteCallError("E_CLOSED", `SSH connection is closed for ${this.facts.alias}`);
 		if (options.signal?.aborted) throw new Error("Operation aborted");
-		const channel = await openChannel(this.client, `bash -c ${shellQuote(watchdogScript(command, cwd))}`);
+		const completionMarker = `pi-remote-call-exit-${randomBytes(12).toString("hex")}`;
+		const channel = await openChannel(this.client, `bash -c ${shellQuote(watchdogScript(command, cwd, completionMarker))}`);
+		const marker = new ExitMarkerFilter(completionMarker);
+		const forwardStderr = (data: Buffer) => {
+			if (data.length > 0) (options.onStderr ?? options.onData)(data);
+		};
 		let exitCode: number | null = null;
 		let exitSeen = false;
 		let timedOut = false;
@@ -286,7 +361,7 @@ export class SshConnection {
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 		if (options.signal?.aborted) onAbort();
 		channel.stdout.on("data", options.onData);
-		channel.stderr.on("data", options.onStderr ?? options.onData);
+		channel.stderr.on("data", (data: Buffer) => forwardStderr(marker.push(data)));
 		channel.on("exit", (code: number | null) => {
 			exitSeen = true;
 			exitCode = typeof code === "number" ? code : null;
@@ -294,6 +369,7 @@ export class SshConnection {
 		return new Promise((resolve, reject) => {
 			channel.once("error", (error: Error) => {
 				if (settled) return;
+				forwardStderr(marker.finish());
 				settled = true;
 				if (timer) clearTimeout(timer);
 				if (forceTimer) clearTimeout(forceTimer);
@@ -302,14 +378,17 @@ export class SshConnection {
 			});
 			channel.once("close", () => {
 				if (settled) return;
+				forwardStderr(marker.finish());
 				settled = true;
 				if (timer) clearTimeout(timer);
 				if (forceTimer) clearTimeout(forceTimer);
 				options.signal?.removeEventListener("abort", onAbort);
 				if (options.signal?.aborted) reject(new Error("aborted"));
 				else if (timedOut) reject(new Error(`timeout:${options.timeout}`));
-				else if (!exitSeen) reject(new RemoteCallError("E_DISCONNECTED", `Remote command on ${this.facts.alias} ended without an exit status; its outcome is unknown`));
-				else resolve({ exitCode });
+				else if (!exitSeen && marker.status !== undefined) resolve({ exitCode: marker.status, missingExitStatus: false });
+				else if (!exitSeen && options.allowMissingExitStatus) resolve({ exitCode: null, missingExitStatus: true });
+				else if (!exitSeen) reject(new RemoteCallError("E_DISCONNECTED", `Remote command on ${this.facts.alias} ended without an exit status or completion marker; its outcome is unknown`));
+				else resolve({ exitCode, missingExitStatus: false });
 			});
 		});
 	}
@@ -376,17 +455,19 @@ export class SshConnection {
 				? `${shellQuote(python.path)} ${shellQuote(helperPath)} ${shellQuote(requestPath)}`
 				: `${shellQuote(python.path)} -c ${shellQuote(PYTHON_HELPER_SOURCE)} ${shellQuote(requestPath)}`;
 			const command = `${helperCommand}; helper_status=$?; rm -f -- ${shellQuote(requestPath)}; exit "$helper_status"`;
-			const { exitCode } = await this.exec(command, this.facts.home, {
+			const { exitCode, missingExitStatus } = await this.exec(command, this.facts.home, {
 				onData: (data) => stdoutChunks.push(Buffer.from(data)),
 				onStderr: (data) => stderrChunks.push(Buffer.from(data)),
 				signal,
+							allowMissingExitStatus: true,
 			});
-			remoteCleanup = true;
+			remoteCleanup = !missingExitStatus;
 			return parsePythonHelperResponse(
 				this.facts.alias,
 				Buffer.concat(stdoutChunks).toString("utf8"),
 				Buffer.concat(stderrChunks).toString("utf8"),
 				exitCode,
+							missingExitStatus,
 			);
 		} finally {
 			if (requestCreated && !remoteCleanup) await sftpUnlink(this.sftp, requestPath).catch(() => undefined);
@@ -397,5 +478,6 @@ export class SshConnection {
 		if (this.closed) return;
 		this.closed = true;
 		this.client.end();
+		closeClients(this.parentClients);
 	}
 }

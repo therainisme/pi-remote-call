@@ -27,3 +27,19 @@ test("helper protocol preserves structured helper errors", () => {
 	const output = JSON.stringify({ ok: false, error: { code: "E_REMOTE_FILE_CHANGED", message: "changed" } });
 	assert.throws(() => parsePythonHelperResponse("alpha", output, "", 1), /changed/);
 });
+
+test("a complete helper success envelope is authoritative when exit status is absent", () => {
+	const result = parsePythonHelperResponse("alpha", success, "", null, true) as { content: string };
+	assert.equal(result.content, "beta");
+});
+
+test("missing exit status with incomplete helper output remains an unknown outcome", () => {
+	assert.throws(
+		() => parsePythonHelperResponse("alpha", "{\"", "", null, true),
+		(error: any) => error.code === "E_DISCONNECTED" && /outcome is unknown/.test(error.message),
+	);
+});
+
+test("a null signalled exit is not treated as a successful helper exit", () => {
+	assert.throws(() => parsePythonHelperResponse("alpha", success, "", null, false), /failed with exit code null/);
+});

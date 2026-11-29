@@ -125,9 +125,16 @@ export function parseSshG(alias: string, output: string): EffectiveSshConfig {
 	};
 }
 
-export async function resolveSshConfig(alias: string): Promise<EffectiveSshConfig> {
+export async function resolveSshConfig(
+	alias: string,
+	destination?: { host: string; user?: string; port?: number },
+): Promise<EffectiveSshConfig> {
 	try {
-		const { stdout } = await execFileAsync("ssh", ["-G", alias], {
+		const args = ["-G"];
+		if (destination?.user) args.push("-l", destination.user);
+		if (destination?.port !== undefined) args.push("-p", String(destination.port));
+		args.push(destination?.host ?? alias);
+		const { stdout } = await execFileAsync("ssh", args, {
 			timeout: 10_000,
 			windowsHide: true,
 			maxBuffer: 4 * 1024 * 1024,

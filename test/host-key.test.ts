@@ -45,3 +45,13 @@ test("a revoked marker wins regardless of known_hosts order", () => {
 	];
 	assert.throws(() => verifyKnownHostKey(config, entries, key), /revoked/);
 });
+
+test("CA entries fail explicitly instead of being treated as plain host keys", () => {
+	const entries = parseKnownHosts(`@cert-authority *.example.com ssh-ed25519 ${key.toString("base64")}\n`);
+	assert.equal(entries.length, 1);
+	assert.equal(entries[0].certAuthority, true);
+	assert.throws(
+		() => verifyKnownHostKey(config, entries, key),
+		(error: any) => error.code === "E_UNSUPPORTED_SSH_OPTION" && /handshake/.test(error.message),
+	);
+});
