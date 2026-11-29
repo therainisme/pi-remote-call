@@ -13,7 +13,7 @@ export class HostManager {
 
 	constructor(readonly config: RemoteCallConfig) {}
 
-	list(): Array<{ host: string; connected: boolean; home?: string; hostname?: string; user?: string; platform?: string; fileMode?: "python" | "sftp"; pythonVersion?: string; helperCache?: "hit" | "installed" | "inline" }> {
+	list(): Array<{ host: string; connected: boolean; home?: string; hostname?: string; user?: string; platform?: string; fileMode?: "python" | "sftp"; pythonVersion?: string; helperCache?: "hit" | "installed" | "inline"; helperCacheError?: string }> {
 		return this.config.hosts.map((host) => {
 			const connection = this.entries.get(host)?.connection;
 			return {
@@ -28,6 +28,7 @@ export class HostManager {
 						fileMode: connection.facts.fileMode,
 						pythonVersion: connection.facts.python?.version,
 						...(connection.facts.helperCache ? { helperCache: connection.facts.helperCache } : {}),
+						...(connection.facts.helperCacheError ? { helperCacheError: connection.facts.helperCacheError } : {}),
 					}
 					: {}),
 			};

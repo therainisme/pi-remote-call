@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseKnownHosts, verifyKnownHostKey } from "../src/host-key.ts";
+import { parseKnownHosts, selectServerHostKeyAlgorithms, verifyKnownHostKey } from "../src/host-key.ts";
 import type { EffectiveSshConfig } from "../src/ssh-config.ts";
 
 const config: EffectiveSshConfig = {
@@ -53,5 +53,24 @@ test("CA entries fail explicitly instead of being treated as plain host keys", (
 	assert.throws(
 		() => verifyKnownHostKey(config, entries, key),
 		(error: any) => error.code === "E_UNSUPPORTED_SSH_OPTION" && /handshake/.test(error.message),
+	);
+});
+
+test("host key algorithm selection preserves OpenSSH policy and order", () => {
+	assert.deepEqual(
+		selectServerHostKeyAlgorithms({ ...config, hostKeyAlgorithms: ["ssh-ed25519", "rsa-sha2-256"] }),
+		["ssh-ed25519", "rsa-sha2-256"],
+	);
+	assert.deepEqual(
+		selectServerHostKeyAlgorithms({ ...config, hostKeyAlgorithms: ["ssh-rsa", "unsupported", "ssh-rsa", "ssh-ed25519"] }),
+		["ssh-rsa", "ssh-ed25519"],
+	);
+	assert.equal(selectServerHostKeyAlgorithms(config), undefined);
+});
+
+test("host key algorithm selection rejects a configuration with no usable transport algorithm", () => {
+	assert.throws(
+		() => selectServerHostKeyAlgorithms({ ...config, hostKeyAlgorithms: ["ssh-ed25519-cert-v01@openssh.com"] }),
+		(error: any) => error.code === "E_UNSUPPORTED_SSH_OPTION" && /None of the HostKeyAlgorithms/.test(error.message),
 	);
 });

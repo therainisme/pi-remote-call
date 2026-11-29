@@ -6,7 +6,9 @@ import {
 	PYTHON_HELPER_SHA256,
 	PYTHON_HELPER_SOURCE,
 	pythonHelperCachePath,
+	helperCacheErrorMessage,
 } from "../src/remote-helper.ts";
+
 
 test("helper cache identity contains the protocol and complete source hash", () => {
 	assert.equal(PYTHON_HELPER_PROTOCOL, 1);
@@ -16,4 +18,13 @@ test("helper cache identity contains the protocol and complete source hash", () 
 		pythonHelperCachePath("/home/alice"),
 		`/home/alice/.pi/agent/cache/pi-remote-call/helper-v1-${PYTHON_HELPER_SHA256}.py`,
 	);
+});
+
+test("helper cache diagnostics redact home paths and control characters", () => {
+	const message = helperCacheErrorMessage(
+		"install helper",
+		new Error("permission denied\nat /home/alice/.pi/cache\u0000"),
+		"/home/alice",
+	);
+	assert.equal(message, "install helper: permission denied at ~/.pi/cache");
 });

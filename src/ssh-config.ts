@@ -18,6 +18,8 @@ export interface EffectiveSshConfig {
 	proxyJump?: string;
 	proxyCommand?: string;
 	hostKeyAlias?: string;
+	hostKeyAlgorithms?: string[];
+	revokedHostKeys?: string;
 }
 
 function unquote(value: string): string {
@@ -110,6 +112,11 @@ export function parseSshG(alias: string, output: string): EffectiveSshConfig {
 	].map((path) => normalizeLocalSshPath(path));
 	if (knownHostsFiles.length === 0) knownHostsFiles.push(join(homedir(), ".ssh", "known_hosts"));
 	const proxyJump = one("proxyjump");
+	const hostKeyAlgorithms = one("hostkeyalgorithms")?.split(",").map((value) => value.trim()).filter(Boolean);
+	const revokedHostKeysValue = one("revokedhostkeys");
+	const revokedHostKeys = revokedHostKeysValue && revokedHostKeysValue.toLowerCase() !== "none"
+		? normalizeLocalSshPath(revokedHostKeysValue)
+		: undefined;
 	return {
 		alias,
 		host,
@@ -122,6 +129,8 @@ export function parseSshG(alias: string, output: string): EffectiveSshConfig {
 		proxyJump: proxyJump && proxyJump !== "none" ? proxyJump : undefined,
 		proxyCommand: one("proxycommand") && one("proxycommand") !== "none" ? one("proxycommand") : undefined,
 		hostKeyAlias: one("hostkeyalias"),
+		...(hostKeyAlgorithms?.length ? { hostKeyAlgorithms } : {}),
+		...(revokedHostKeys ? { revokedHostKeys } : {}),
 	};
 }
 

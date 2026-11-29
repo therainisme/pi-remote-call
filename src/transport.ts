@@ -2,13 +2,13 @@ import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { posix } from "node:path";
 import type { Duplex } from "node:stream";
-import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from "ssh2";
+import { Client, type ClientChannel, type ConnectConfig, type ServerHostKeyAlgorithm, type SFTPWrapper } from "ssh2";
 import type { BashOperations, EditOperations, ReadOperations, WriteOperations } from "@earendil-works/pi-coding-agent";
 import { asRemoteCallError, RemoteCallError } from "./errors.ts";
 import { ExitMarkerFilter } from "./exit-marker.ts";
-import { loadKnownHostEntries, verifyKnownHostKey, type KnownHostEntry } from "./host-key.ts";
+import { loadKnownHostEntries, selectServerHostKeyAlgorithms, verifyKnownHostKey, type KnownHostEntry } from "./host-key.ts";
 import type { PythonFileRequest } from "./python-files.ts";
-import { PYTHON_HELPER_BYTES, PYTHON_HELPER_SHA256, PYTHON_HELPER_SOURCE, pythonHelperCachePath } from "./remote-helper.ts";
+import { PYTHON_HELPER_BYTES, PYTHON_HELPER_SHA256, PYTHON_HELPER_SOURCE, helperCacheErrorMessage, pythonHelperCachePath } from "./remote-helper.ts";
 import { parsePythonHelperResponse } from "./python-protocol.ts";
 import { openProxyCommand, parseProxyJumpDestination } from "./proxy.ts";
 import { remoteCommandScript, shellQuote } from "./remote-path.ts";
@@ -35,6 +35,7 @@ export interface RemoteHostFacts {
 	fileMode: "python" | "sftp";
 	python?: { path: string; version: string };
 	helperCache?: "hit" | "installed" | "inline";
+	helperCacheError?: string;
 }
 
 type AuthAttempt =
@@ -106,6 +107,7 @@ async function connectWithAttempt(
 	knownHosts: KnownHostEntry[],
 	attempt: AuthAttempt,
 	sock?: Duplex,
+	hostKeyAlgorithms?: ServerHostKeyAlgorithm[],
 ): Promise<Client> {
 	return new Promise((resolve, reject) => {
 		const client = new Client();
@@ -130,6 +132,7 @@ async function connectWithAttempt(
 			},
 		};
 		if (sock) options.sock = sock;
+		if (hostKeyAlgorithms) options.algorithms = { serverHostKey: hostKeyAlgorithms };
 		if (attempt.kind === "agent") options.agent = attempt.agent;
 		else options.privateKey = attempt.privateKey;
 		const onError = (error: Error) => {
@@ -160,6 +163,14 @@ async function authAttempts(config: EffectiveSshConfig): Promise<AuthAttempt[]> 
 		}
 	}
 	return attempts;
+}
+
+export function isAuthenticationFailure(error: unknown): boolean {
+	if (error instanceof RemoteCallError) return error.code === "E_AUTH";
+	const candidate = error as { level?: unknown } | undefined;
+	if (candidate?.level === "client-authentication") return true;
+	const message = error instanceof Error ? error.message : String(error);
+	return /Cannot parse privateKey|encrypted private key|private key.*passphrase|All configured authentication methods failed/i.test(message);
 }
 
 export type SshConfigResolver = (specification: string) => Promise<EffectiveSshConfig>;
@@ -193,6 +204,14 @@ async function connectClient(
 	if (!via && config.proxyJump && config.proxyCommand) {
 		throw new RemoteCallError("E_SSH_CONFIG", `${config.alias} has both ProxyJump and ProxyCommand; use one proxy method`);
 	}
+	if (config.revokedHostKeys) {
+		throw new RemoteCallError(
+			"E_UNSUPPORTED_SSH_OPTION",
+			`${config.alias} uses RevokedHostKeys/KRL, which this transport cannot enforce`,
+			"The connection was refused before authentication. KRL support is required for this alias",
+		);
+	}
+	const hostKeyAlgorithms = selectServerHostKeyAlgorithms(config);
 	const parents: Client[] = [];
 	try {
 		// A socket supplied by an explicit ProxyJump list defines this hop's route.
@@ -232,19 +251,22 @@ async function connectClient(
 		for (const attempt of attempts) {
 			try {
 				const sock = socketFactory ? await socketFactory() : undefined;
-				const client = await connectWithAttempt(config, knownHosts, attempt, sock);
+				const client = await connectWithAttempt(config, knownHosts, attempt, sock, hostKeyAlgorithms);
 				return { client, parents };
 			} catch (error) {
 				lastError = error;
 				if (error instanceof RemoteCallError && (error.code.startsWith("E_HOST_KEY") || error.code === "E_UNSUPPORTED_SSH_OPTION")) throw error;
 			}
 		}
-		throw new RemoteCallError(
-			"E_AUTH",
-			`Non-interactive SSH authentication failed for ${config.alias}`,
-			`Make ssh ${config.alias} work without a password or passphrase, then retry. Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
-			{ cause: lastError },
-		);
+		if (isAuthenticationFailure(lastError)) {
+			throw new RemoteCallError(
+				"E_AUTH",
+				`Non-interactive SSH authentication failed for ${config.alias}`,
+				`Make ssh ${config.alias} work without a password or passphrase, then retry. Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+				{ cause: lastError },
+			);
+		}
+		throw asRemoteCallError(lastError, "E_CONNECT", `Cannot establish an SSH transport for ${config.alias}`);
 	} catch (error) {
 		closeClients(parents);
 		throw error;
@@ -416,21 +438,31 @@ export class SshConnection {
 			this.helperReady = (async () => {
 				const cachePath = pythonHelperCachePath(this.facts.home);
 				const cacheDirectory = posix.dirname(cachePath);
+				let stage = "inspect cache";
 				try {
 					const cached = await sftpLstat(this.sftp, cachePath).catch(() => undefined);
-					if (cached?.isFile() && cached.size === PYTHON_HELPER_BYTES && (cached.mode & 0o077) === 0 && await this.verifyPythonHelper(cachePath)) {
-						this.facts.helperCache = "hit";
-						return cachePath;
+					if (cached?.isFile() && cached.size === PYTHON_HELPER_BYTES && (cached.mode & 0o077) === 0) {
+						stage = "verify cached helper";
+						if (await this.verifyPythonHelper(cachePath)) {
+							this.facts.helperCache = "hit";
+							delete this.facts.helperCacheError;
+							return cachePath;
+						}
 					}
+					stage = "create cache directory";
 					await sftpMkdirP(this.sftp, cacheDirectory);
 					await sftpSetStat(this.sftp, cacheDirectory, { mode: 0o700 });
+					stage = "install helper";
 					await sftpWriteFileAtomic(this.sftp, cachePath, PYTHON_HELPER_SOURCE, true);
 					await sftpSetStat(this.sftp, cachePath, { mode: 0o600 });
+					stage = "verify installed helper";
 					if (!await this.verifyPythonHelper(cachePath)) throw new Error("Cached helper hash verification failed");
 					this.facts.helperCache = "installed";
+					delete this.facts.helperCacheError;
 					return cachePath;
-				} catch {
+				} catch (error) {
 					this.facts.helperCache = "inline";
+					this.facts.helperCacheError = helperCacheErrorMessage(stage, error, this.facts.home);
 					return undefined;
 				}
 			})();

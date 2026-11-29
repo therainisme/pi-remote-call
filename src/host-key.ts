@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
+import type { ServerHostKeyAlgorithm } from "ssh2";
 import type { EffectiveSshConfig } from "./ssh-config.ts";
 import { RemoteCallError } from "./errors.ts";
 
@@ -9,6 +10,31 @@ export interface KnownHostEntry {
 	certAuthority?: boolean;
 }
 
+const SSH2_HOST_KEY_ALGORITHMS = new Set<string>([
+	"ssh-ed25519",
+	"ecdsa-sha2-nistp256",
+	"ecdsa-sha2-nistp384",
+	"ecdsa-sha2-nistp521",
+	"rsa-sha2-512",
+	"rsa-sha2-256",
+	"ssh-rsa",
+	"ssh-dss",
+]);
+
+export function selectServerHostKeyAlgorithms(config: EffectiveSshConfig): ServerHostKeyAlgorithm[] | undefined {
+	if (!config.hostKeyAlgorithms?.length) return undefined;
+	const selected = [...new Set(config.hostKeyAlgorithms.filter((algorithm): algorithm is ServerHostKeyAlgorithm =>
+		SSH2_HOST_KEY_ALGORITHMS.has(algorithm)
+	))];
+	if (selected.length === 0) {
+		throw new RemoteCallError(
+			"E_UNSUPPORTED_SSH_OPTION",
+			`None of the HostKeyAlgorithms configured for ${config.alias} are supported by the ssh2 transport`,
+			"Certificate and security-key host algorithms require separate transport support",
+		);
+	}
+	return selected;
+}
 export function parseKnownHosts(output: string): KnownHostEntry[] {
 	const entries: KnownHostEntry[] = [];
 	for (const rawLine of output.split(/\r?\n/)) {

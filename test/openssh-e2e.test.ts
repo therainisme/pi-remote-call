@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { userInfo } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,8 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { SshConnection } from "../src/transport.ts";
 import type { EffectiveSshConfig } from "../src/ssh-config.ts";
+import { pythonHelperCachePath } from "../src/remote-helper.ts";
+import { shellQuote } from "../src/remote-path.ts";
 
 const execFileAsync = promisify(execFile);
 const enabled = process.env.PI_REMOTE_CALL_E2E === "1" && process.platform === "linux";
@@ -77,6 +79,18 @@ async function generateKey(path: string): Promise<void> {
 	await execFileAsync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", path]);
 }
 
+async function waitForFile(path: string): Promise<string> {
+	const deadline = Date.now() + 5_000;
+	while (Date.now() < deadline) {
+		try {
+			return await readFile(path, "utf8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+	}
+	throw new Error(`Timed out waiting for ${path}`);
+}
 async function exerciseBash(connection: SshConnection, expected: string): Promise<void> {
 	let output = "";
 	const result = await connection.bashOperations().exec("printf stdout; printf stderr >&2; exit 7", connection.facts.home, {
@@ -103,8 +117,9 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 	const targetHostKey = join(root, "target-host-key");
 	const secondJumpHostKey = join(root, "second-jump-host-key");
 	const caKey = join(root, "ca-key");
+	const rejectedKey = join(root, "rejected-key");
 	await Promise.all([
-		generateKey(userKey), generateKey(jumpHostKey), generateKey(secondJumpHostKey), generateKey(targetHostKey), generateKey(caKey),
+		generateKey(userKey), generateKey(rejectedKey), generateKey(jumpHostKey), generateKey(secondJumpHostKey), generateKey(targetHostKey), generateKey(caKey),
 	]);
 	await execFileAsync("ssh-keygen", [
 		"-q", "-s", caKey, "-I", "target-e2e", "-h", "-n", "127.0.0.1", "-V", "-1h:+1h", `${targetHostKey}.pub`,
@@ -142,6 +157,7 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 		identityFiles: [userKey],
 		identitiesOnly: true,
 		knownHostsFiles: [knownHosts],
+		hostKeyAlgorithms: ["ssh-ed25519"],
 		...overrides,
 	});
 	const jumpConfig: EffectiveSshConfig = {
@@ -152,6 +168,7 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 		identityFiles: [userKey],
 		identitiesOnly: true,
 		knownHostsFiles: [knownHosts],
+		hostKeyAlgorithms: ["ssh-ed25519"],
 	};
 	const secondJumpConfig: EffectiveSshConfig = {
 		...jumpConfig,
@@ -177,6 +194,108 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 			const result = await connection.runPythonFileOperation({ operation: "read", path: remotePath, offset: 2, limit: 1 }) as { content: string };
 			assert.equal(result.content, "beta");
 			assert.notEqual(connection.facts.helperCache, "inline");
+		} finally {
+			connection.close();
+		}
+	});
+
+	await t.test("a corrupted helper cache is reinstalled and verified on a new connection", async () => {
+		await writeFile(pythonHelperCachePath(root), "corrupted", { mode: 0o600 });
+		const connection = await SshConnection.connectResolved(targetConfig());
+		try {
+			connection.facts.home = root;
+			const result = await connection.runPythonFileOperation({ operation: "read", path: join(root, "remote-file.txt"), offset: 1, limit: 1 }) as { content: string };
+			assert.equal(result.content, "alpha");
+			assert.equal(connection.facts.helperCache, "installed");
+			assert.equal(connection.facts.helperCacheError, undefined);
+		} finally {
+			connection.close();
+		}
+	});
+
+	await t.test("cache fallback reports a diagnostic while the inline helper still completes", async () => {
+		const fallbackHome = join(root, "fallback-home");
+		const cacheParent = join(fallbackHome, ".pi", "agent", "cache");
+		await mkdir(cacheParent, { recursive: true });
+		await writeFile(join(cacheParent, "pi-remote-call"), "not a directory", { mode: 0o600 });
+		const connection = await SshConnection.connectResolved(targetConfig());
+		try {
+			connection.facts.home = fallbackHome;
+			const target = join(root, "inline-file.txt");
+			await connection.runPythonFileOperation({ operation: "write", path: target, content: "inline works\n" });
+			assert.equal(connection.facts.helperCache, "inline");
+			assert.match(connection.facts.helperCacheError ?? "", /create cache directory/);
+			assert.equal(await readFile(target, "utf8"), "inline works\n");
+		} finally {
+			connection.close();
+		}
+	});
+
+	await t.test("an injected fsync failure preserves the original file without replay", async () => {
+		const connection = await SshConnection.connectResolved(targetConfig());
+		try {
+			connection.facts.home = root;
+			const target = join(root, "fsync-target.txt");
+			await connection.runPythonFileOperation({ operation: "write", path: target, content: "before\n" });
+			const python = connection.facts.python!;
+			const realPython = python.path;
+			const faultDirectory = join(root, "fsync-fault");
+			await mkdir(faultDirectory, { recursive: true });
+			await writeFile(join(faultDirectory, "sitecustomize.py"), "import os\ndef fail_fsync(fd):\n    raise OSError(28, 'injected fsync failure')\nos.fsync = fail_fsync\n", { mode: 0o600 });
+			const wrapper = join(root, "python-no-fsync.sh");
+			await writeFile(wrapper, `#!/bin/sh\nexport PYTHONPATH=${shellQuote(faultDirectory)}\nexec ${shellQuote(realPython)} "$@"\n`, { mode: 0o700 });
+			python.path = wrapper;
+			await assert.rejects(
+				connection.runPythonFileOperation({ operation: "write", path: target, content: "after\n" }),
+				/injected fsync failure/,
+			);
+			assert.equal(await readFile(target, "utf8"), "before\n");
+		} finally {
+			connection.close();
+		}
+	});
+
+	await t.test("cancellation through a real channel kills the remote process group", async () => {
+		const connection = await SshConnection.connectResolved(targetConfig());
+		const controller = new AbortController();
+		const pidPath = join(root, "cancel.pid");
+		const pending = connection.bashOperations().exec(
+			`printf '%s\\n' "$$" > ${shellQuote(pidPath)}; exec sleep 30`,
+			root,
+			{ onData: () => undefined, signal: controller.signal, timeout: 15 },
+		);
+		try {
+			const pid = (await waitForFile(pidPath)).trim();
+			assert.match(pid, /^[0-9]+$/);
+			controller.abort();
+			await assert.rejects(pending, /aborted/i);
+			const check = await connection.bashOperations().exec(
+				`if kill -0 ${pid} 2>/dev/null; then exit 1; fi`,
+				root,
+				{ onData: () => undefined, timeout: 5 },
+			);
+			assert.equal(check.exitCode, 0);
+		} finally {
+			controller.abort();
+			await pending.catch(() => undefined);
+			connection.close();
+		}
+	});
+
+	await t.test("killing one OpenSSH session without status or marker reports an unknown outcome", async () => {
+		const connection = await SshConnection.connectResolved(targetConfig());
+		try {
+			await assert.rejects(
+				connection.bashOperations().exec(
+					`set -- $(ps -o ppid= -p "$PPID")
+[ "$#" -eq 1 ] || exit 90
+case "$1" in (*[!0-9]*|'') exit 91;; esac
+kill -KILL "$1"`,
+					root,
+					{ onData: () => undefined, timeout: 10 },
+				),
+				(error: any) => error.code === "E_DISCONNECTED" && /unknown|exit status/.test(error.message),
+			);
 		} finally {
 			connection.close();
 		}
@@ -219,6 +338,29 @@ socket.once("error", (error) => { console.error(error.message); process.exitCode
 		} finally {
 			connection.close();
 		}
+	});
+
+	await t.test("network, proxy, and authentication failures retain distinct diagnostics", async () => {
+		const unusedPort = await freePort();
+		await assert.rejects(
+			SshConnection.connectResolved(targetConfig({ port: unusedPort })),
+			(error: any) => error.code === "E_CONNECT" && !/authentication failed/.test(error.message),
+		);
+		await assert.rejects(
+			SshConnection.connectResolved(targetConfig({ proxyCommand: "exit 97" })),
+			(error: any) => error.code === "E_CONNECT" && /ProxyCommand/.test(error.message),
+		);
+		await assert.rejects(
+			SshConnection.connectResolved(targetConfig({ identityFiles: [rejectedKey] })),
+			(error: any) => error.code === "E_AUTH" && /authentication failed/.test(error.message),
+		);
+	});
+
+	await t.test("RevokedHostKeys refuses the target before attempting a connection", async () => {
+		await assert.rejects(
+			SshConnection.connectResolved(targetConfig({ revokedHostKeys: join(root, "revoked.krl") })),
+			(error: any) => error.code === "E_UNSUPPORTED_SSH_OPTION" && /cannot enforce/.test(error.message),
+		);
 	});
 
 	await t.test("CA-only trust fails explicitly without weakening verification", async () => {

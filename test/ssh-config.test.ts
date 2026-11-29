@@ -14,6 +14,8 @@ identitiesonly yes
 userknownhostsfile "~/.ssh/known hosts" ~/.ssh/known_hosts2
 globalknownhostsfile /etc/ssh/ssh_known_hosts
 hostkeyalias verified-example
+hostkeyalgorithms ssh-ed25519,rsa-sha2-256
+revokedhostkeys none
 proxyjump none
 proxycommand none
 `;
@@ -29,6 +31,8 @@ test("parseSshG uses effective OpenSSH values and quoted lists", () => {
 	assert.equal(config.hostKeyAlias, "verified-example");
 	assert.equal(config.proxyJump, undefined);
 	assert.equal(config.proxyCommand, undefined);
+	assert.deepEqual(config.hostKeyAlgorithms, ["ssh-ed25519", "rsa-sha2-256"]);
+	assert.equal(config.revokedHostKeys, undefined);
 });
 
 test("splitSshWords handles quoted paths", () => {
@@ -43,6 +47,11 @@ test("parseSshG retains unsupported proxy settings for an explicit error", () =>
 test("parseSshG rejects missing hosts and invalid ports", () => {
 	assert.throws(() => parseSshG("bad", "user alice\nport 22\n"), /no hostname/);
 	assert.throws(() => parseSshG("bad", "hostname host\nport nope\n"), /Invalid SSH port/);
+});
+
+test("parseSshG retains a configured KRL so the transport can fail closed", () => {
+	const config = parseSshG("example", "hostname host.example.com\nrevokedhostkeys ~/.ssh/revoked.krl\n");
+	assert.equal(config.revokedHostKeys, join(homedir(), ".ssh", "revoked.krl"));
 });
 
 test("normalizeLocalSshPath converts MSYS, Cygwin, and Windows OpenSSH paths", () => {
