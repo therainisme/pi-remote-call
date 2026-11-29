@@ -101,24 +101,36 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 	const userKey = join(root, "user-key");
 	const jumpHostKey = join(root, "jump-host-key");
 	const targetHostKey = join(root, "target-host-key");
+	const secondJumpHostKey = join(root, "second-jump-host-key");
 	const caKey = join(root, "ca-key");
-	await Promise.all([generateKey(userKey), generateKey(jumpHostKey), generateKey(targetHostKey), generateKey(caKey)]);
+	await Promise.all([
+		generateKey(userKey), generateKey(jumpHostKey), generateKey(secondJumpHostKey), generateKey(targetHostKey), generateKey(caKey),
+	]);
 	await execFileAsync("ssh-keygen", [
 		"-q", "-s", caKey, "-I", "target-e2e", "-h", "-n", "127.0.0.1", "-V", "-1h:+1h", `${targetHostKey}.pub`,
 	]);
 	const authorizedKeys = join(root, "authorized_keys");
 	await writeFile(authorizedKeys, await readFile(`${userKey}.pub`), { mode: 0o600 });
 	const jumpPort = await freePort();
+	let secondJumpPort = await freePort();
+	while (secondJumpPort === jumpPort) secondJumpPort = await freePort();
 	let targetPort = await freePort();
-	while (targetPort === jumpPort) targetPort = await freePort();
+	while (targetPort === jumpPort || targetPort === secondJumpPort) targetPort = await freePort();
 	processes.push(await startSshd(root, "jump", jumpPort, jumpHostKey, authorizedKeys));
+	processes.push(await startSshd(root, "second-jump", secondJumpPort, secondJumpHostKey, authorizedKeys));
 	processes.push(await startSshd(root, "target", targetPort, targetHostKey, authorizedKeys, `${targetHostKey}-cert.pub`));
 
 	const jumpPublic = (await readFile(`${jumpHostKey}.pub`, "utf8")).trim();
 	const targetPublic = (await readFile(`${targetHostKey}.pub`, "utf8")).trim();
+	const secondJumpPublic = (await readFile(`${secondJumpHostKey}.pub`, "utf8")).trim();
 	const caPublic = (await readFile(`${caKey}.pub`, "utf8")).trim();
 	const knownHosts = join(root, "known_hosts");
-	await writeFile(knownHosts, `[127.0.0.1]:${jumpPort} ${jumpPublic}\n[127.0.0.1]:${targetPort} ${targetPublic}\n`, { mode: 0o600 });
+	await writeFile(knownHosts, [
+		`[127.0.0.1]:${jumpPort} ${jumpPublic}`,
+		`[127.0.0.1]:${secondJumpPort} ${secondJumpPublic}`,
+		`[127.0.0.1]:${targetPort} ${targetPublic}`,
+		"",
+	].join("\n"), { mode: 0o600 });
 	const caKnownHosts = join(root, "ca_known_hosts");
 	await writeFile(caKnownHosts, `@cert-authority [127.0.0.1]:${targetPort} ${caPublic}\n`, { mode: 0o600 });
 
@@ -141,9 +153,18 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 		identitiesOnly: true,
 		knownHostsFiles: [knownHosts],
 	};
+	const secondJumpConfig: EffectiveSshConfig = {
+		...jumpConfig,
+		alias: "second-jump-e2e",
+		port: secondJumpPort,
+		// The explicit jump list must reach this hop through the first jump,
+		// rather than opening this deliberately unusable local ProxyCommand.
+		proxyCommand: "exit 97",
+	};
 	const resolver = async (specification: string) => {
-		assert.equal(specification, "jump-e2e");
-		return jumpConfig;
+		if (specification === "jump-e2e") return jumpConfig;
+		assert.equal(specification, "second-jump-e2e");
+		return secondJumpConfig;
 	};
 
 	await t.test("direct SSH preserves output, exit status, and Python file operations", async () => {
@@ -165,6 +186,19 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 		const connection = await SshConnection.connectResolved(targetConfig({ proxyJump: "jump-e2e" }), resolver);
 		try {
 			assert.equal(connection.parentClients.length, 1);
+			await exerciseBash(connection, "target-e2e");
+		} finally {
+			connection.close();
+		}
+	});
+
+	await t.test("comma-separated ProxyJump uses each preceding hop", async () => {
+		const connection = await SshConnection.connectResolved(
+			targetConfig({ proxyJump: "jump-e2e,second-jump-e2e" }),
+			resolver,
+		);
+		try {
+			assert.equal(connection.parentClients.length, 2);
 			await exerciseBash(connection, "target-e2e");
 		} finally {
 			connection.close();

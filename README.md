@@ -152,7 +152,7 @@ Connections also close during Pi session shutdown. A later call reconnects on de
 - Unknown or changed host keys fail. The extension never disables host-key checks or automatically trusts a new key.
 - Passwords, private-key passphrases, interactive 2FA, and keyboard-interactive authentication are not requested. Fix `ssh <alias>` so it works noninteractively first.
 - A failed command or write is not automatically replayed after reconnecting.
-- If a connection disappears before a command returns an exit status, the tool reports that its outcome is unknown.
+- Bash commands use a random stderr completion marker to recover the real exit code if SSH omits `exit-status`. If both are absent, the outcome remains unknown. A Python helper success is accepted without either status only when its complete JSON envelope contains `result`; writes are never replayed.
 - Python is probed when a connection opens. There is no mid-operation fallback: once a helper starts, its failure is returned and the operation is not replayed through SFTP.
 - There are deliberately no request queues, concurrency limits, file locks, or forced serial writes. Avoid conflicting parallel edits. Concurrent writes to one path can overwrite one another.
 

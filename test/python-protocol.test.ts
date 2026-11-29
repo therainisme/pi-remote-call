@@ -33,6 +33,13 @@ test("a complete helper success envelope is authoritative when exit status is ab
 	assert.equal(result.content, "beta");
 });
 
+test("a success flag without a result cannot replace a missing exit status", () => {
+	assert.throws(
+		() => parsePythonHelperResponse("alpha", JSON.stringify({ ok: true }), "", null, true),
+		(error: any) => error.code === "E_DISCONNECTED" && /without a result/.test(error.message),
+	);
+});
+
 test("missing exit status with incomplete helper output remains an unknown outcome", () => {
 	assert.throws(
 		() => parsePythonHelperResponse("alpha", "{\"", "", null, true),

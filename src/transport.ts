@@ -187,28 +187,33 @@ async function connectClient(
 	config: EffectiveSshConfig,
 	resolver: SshConfigResolver,
 	stack: string[] = [],
+	via?: () => Promise<Duplex>,
 ): Promise<ClientTransport> {
 	if (stack.includes(config.alias)) throw new RemoteCallError("E_SSH_CONFIG", `ProxyJump cycle detected at ${config.alias}`);
-	if (config.proxyJump && config.proxyCommand) {
+	if (!via && config.proxyJump && config.proxyCommand) {
 		throw new RemoteCallError("E_SSH_CONFIG", `${config.alias} has both ProxyJump and ProxyCommand; use one proxy method`);
 	}
 	const parents: Client[] = [];
 	try {
-		let socketFactory: (() => Promise<Duplex>) | undefined;
-		if (config.proxyJump) {
+		// A socket supplied by an explicit ProxyJump list defines this hop's route.
+		// Do not apply the hop's own proxy configuration a second time.
+		let socketFactory = via;
+		if (!socketFactory && config.proxyJump) {
 			const specifications = config.proxyJump.split(",").map((value) => value.trim()).filter(Boolean);
 			if (specifications.length === 0) throw new RemoteCallError("E_SSH_CONFIG", `ProxyJump is empty for ${config.alias}`);
 			let previous: Client | undefined;
 			for (const specification of specifications) {
 				const jumpConfig = await resolver(specification);
-				const jump = await connectClient(jumpConfig, resolver, [...stack, config.alias]);
+				const upstream = previous;
+				const nextVia = upstream ? () => forwardOut(upstream, jumpConfig.host, jumpConfig.port) : undefined;
+				const jump = await connectClient(jumpConfig, resolver, [...stack, config.alias], nextVia);
 				parents.push(...jump.parents, jump.client);
 				previous = jump.client;
 			}
 			if (!previous) throw new RemoteCallError("E_SSH_CONFIG", `ProxyJump is empty for ${config.alias}`);
 			const jump = previous;
 			socketFactory = () => forwardOut(jump, config.host, config.port);
-		} else if (config.proxyCommand) {
+		} else if (!socketFactory && config.proxyCommand) {
 			socketFactory = async () => openProxyCommand(config);
 		}
 		const knownHosts = await loadKnownHostEntries(config);
@@ -225,9 +230,8 @@ async function connectClient(
 		}
 		let lastError: unknown;
 		for (const attempt of attempts) {
-			let sock: Duplex | undefined;
 			try {
-				sock = socketFactory ? await socketFactory() : undefined;
+				const sock = socketFactory ? await socketFactory() : undefined;
 				const client = await connectWithAttempt(config, knownHosts, attempt, sock);
 				return { client, parents };
 			} catch (error) {

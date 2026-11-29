@@ -23,7 +23,12 @@ export function parsePythonHelperResponse(
 			{ cause: error },
 		);
 	}
-	if (envelope.ok === true && (exitCode === 0 || missingExitStatus)) return envelope.result;
+	if (envelope.ok === true && (exitCode === 0 || missingExitStatus)) {
+		if (missingExitStatus && !Object.hasOwn(envelope, "result")) {
+			throw new RemoteCallError("E_DISCONNECTED", `Python helper on ${alias} returned a success flag without a result after its exit status was lost; its outcome is unknown`);
+		}
+		return envelope.result;
+	}
 	const code = typeof envelope.error?.code === "string" ? envelope.error.code : "E_REMOTE_HELPER";
 	const message = typeof envelope.error?.message === "string"
 		? envelope.error.message
