@@ -112,6 +112,7 @@ async function connectWithAttempt(
 	return new Promise((resolve, reject) => {
 		const client = new Client();
 		let hostKeyError: RemoteCallError | undefined;
+		let settled = false;
 		const options: ConnectConfig = {
 			host: config.host,
 			port: config.port,
@@ -137,11 +138,14 @@ async function connectWithAttempt(
 		else options.privateKey = attempt.privateKey;
 		const onError = (error: Error) => {
 			client.end();
+			if (settled) return;
+			settled = true;
 			if (hostKeyError) return reject(hostKeyError);
 			reject(error);
 		};
-		client.once("error", onError);
+		client.on("error", onError);
 		client.once("ready", () => {
+			settled = true;
 			client.removeListener("error", onError);
 			client.on("error", () => undefined);
 			resolve(client);
