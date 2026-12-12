@@ -10,23 +10,34 @@ permissions:
 
 jobs:
   check:
-    name: ${{ matrix.os }} / Node 22
+    name: ${{ matrix.os }} / Node ${{ matrix.node }} / Python ${{ matrix.python }} / Pi ${{ matrix.pi }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [22]
+        python: ["3.12"]
+        pi: ["1.7.0"]
+        include:
+          - os: ubuntu-22.04
+            node: 24
+            python: "3.8"
+            pi: latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - run: npm ci
+      - name: Test current Pi in addition to the locked minimum
+        if: matrix.pi == 'latest'
+        run: npm install --no-save @earendil-works/pi-coding-agent@latest @earendil-works/pi-ai@latest
       - name: Install OpenSSH server for real transport tests
         if: runner.os == 'Linux'
         run: |
@@ -39,3 +50,6 @@ jobs:
         env:
           PI_REMOTE_CALL_E2E: ${{ runner.os == 'Linux' && '1' || '0' }}
           PI_REMOTE_CALL_SSHD: /usr/sbin/sshd
+      - run: npm run smoke
+        env:
+          PI_SMOKE_VERSION: ${{ matrix.pi }}

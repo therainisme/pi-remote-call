@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { symlink, lstat, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { userInfo } from "node:os";
 import { join } from "node:path";
@@ -216,6 +216,33 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 			assert.notEqual(connection.facts.helperCache, "inline");
 			assert.equal(diagnostics.checks("target-e2e").bash, true);
 			assert.equal(diagnostics.stages.find((event) => event.stage === "transport")?.transport, "direct");
+		} finally {
+			connection.close();
+		}
+	});
+
+	await t.test("SFTP rejects symlinks and stale edits, and coordinates locks with Python", async () => {
+		const connection = await SshConnection.connectResolved(targetConfig());
+		try {
+			connection.facts.home = root;
+			const path = join(root, "guarded.txt");
+			const link = join(root, "guarded-link.txt");
+			const writer = connection.writeOperations();
+			await writer.writeFile(path, "old");
+			await symlink(path, link);
+			await assert.rejects(writer.writeFile(link, "bad"), { code: "E_REMOTE_METADATA" });
+			assert.ok((await lstat(link)).isSymbolicLink());
+			const editor = connection.editOperations();
+			await editor.readFile(path);
+			await writeFile(path, "new");
+			await assert.rejects(editor.writeFile(path, "stale"), { code: "E_REMOTE_FILE_CHANGED" });
+			connection.facts.fileMode = "sftp";
+			await connection.mutate(path, "edit", new AbortController().signal, async () => {
+				await assert.rejects(connection.runPythonFileOperation({ operation: "write", path, content: "bad" }), { code: "E_REMOTE_FILE_CHANGED" });
+			});
+			assert.equal(await readFile(path, "utf8"), "new");
+			await writer.writeFile(path, "final");
+			assert.equal(await readFile(path, "utf8"), "final");
 		} finally {
 			connection.close();
 		}

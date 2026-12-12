@@ -14,6 +14,7 @@ export interface PythonFileRequest {
 	path: string;
 	offset?: number;
 	limit?: number;
+	fast?: boolean;
 	content?: string;
 	edits?: ExactEdit[];
 }
@@ -23,6 +24,7 @@ export interface PythonFileExecutor {
 }
 
 interface PythonReadResult {
+	partial?: boolean;
 	content: string;
 	totalFileLines: number;
 	selectedLines: number;
@@ -62,6 +64,7 @@ export function supportsPythonReadRange(offset?: number, limit?: number): boolea
 function readResult(value: unknown): PythonReadResult {
 	const result = record(value, "read");
 	return {
+		partial: result.partial === true,
 		content: stringField(result, "content"),
 		totalFileLines: numberField(result, "totalFileLines"),
 		selectedLines: numberField(result, "selectedLines"),
@@ -93,6 +96,7 @@ export function formatPythonRead(path: string, offset: number | undefined, limit
 	const userLimitedLines = limit === undefined
 		? undefined
 		: Math.min(startLine + limit, result.totalFileLines) - startLine;
+	const total = result.partial ? "" : ` of ${result.totalFileLines}`;
 	let outputText: string;
 	let details: ReadToolDetails | undefined;
 
@@ -104,11 +108,13 @@ export function formatPythonRead(path: string, offset: number | undefined, limit
 		const nextOffset = endLineDisplay + 1;
 		outputText = truncation.content;
 		if (truncation.truncatedBy === "lines") {
-			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${result.totalFileLines}. Use offset=${nextOffset} to continue.]`;
+			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay}${total}. Use offset=${nextOffset} to continue.]`;
 		} else {
-			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${result.totalFileLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Use offset=${nextOffset} to continue.]`;
+			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay}${total} (${formatSize(DEFAULT_MAX_BYTES)} limit). Use offset=${nextOffset} to continue.]`;
 		}
 		details = { truncation };
+	} else if (result.partial) {
+		outputText = `${truncation.content}\n\n[More lines in file. Use offset=${startLineDisplay + result.selectedLines} to continue.]`;
 	} else if (userLimitedLines !== undefined && startLine + userLimitedLines < result.totalFileLines) {
 		const remaining = result.totalFileLines - (startLine + userLimitedLines);
 		const nextOffset = startLine + userLimitedLines + 1;
@@ -130,9 +136,10 @@ export async function pythonReadFile(
 	offset: number | undefined,
 	limit: number | undefined,
 	signal?: AbortSignal,
+	fast = false,
 ) {
 	throwIfAborted(signal);
-	const response = await executor.runPythonFileOperation({ operation: "read", path, offset, limit }, signal);
+	const response = await executor.runPythonFileOperation({ operation: "read", path, offset, limit, ...(fast ? { fast } : {}) }, signal);
 	throwIfAborted(signal);
 	return formatPythonRead(path, offset, limit, readResult(response));
 }

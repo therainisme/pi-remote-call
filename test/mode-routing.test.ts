@@ -10,7 +10,8 @@ function toolsFor(connection: Record<string, unknown>) {
 	const pi = { registerTool: (tool: any) => registered.set(tool.name, tool) } as unknown as ExtensionAPI;
 	const manager = {
 		config: { version: 1, hosts: ["alpha"] },
-		get: async () => connection,
+		// Simulate the transport guard without opening a real SFTP channel.
+		use: async (_host: string, _signal: unknown, run: Function) => run({ ...connection, mutate: (_path: string, _op: string, _signal: unknown, run: Function) => run() }),
 		list: () => [{ host: "alpha", connected: true }],
 	} as unknown as HostManager;
 	registerRemoteTools(pi, manager);
@@ -107,4 +108,19 @@ test("Python write receives one absolute-path request and no SFTP fallback", asy
 	assert.deepEqual(request, { operation: "write", path: "/home/alice/dir/a.txt", content: "content" });
 	assert.equal(result.content[0].text, "Successfully wrote to dir/a.txt");
 	assert.equal(fallbackCalled, false);
+});
+
+test("SFTP rejects invalid UTF-8 and oversized inputs before writing", async () => {
+	for (const [bytes, code] of [[Buffer.from([65, 255]), "E_REMOTE_ENCODING"], [Buffer.alloc(8388609), "E_REMOTE_SIZE"]] as const) {
+		const tools = toolsFor({
+			facts: { home: "/home/alice", fileMode: "sftp" },
+			editOperations: () => ({
+				access: async () => {}, readFile: async () => bytes,
+				writeFile: async () => assert.fail("must not write"),
+			}),
+		});
+		await assert.rejects(tools.get("remote_edit").execute("call", {
+			host: "alpha", path: "file", edits: [{ oldText: "A", newText: "B" }],
+		}), { code });
+	}
 });

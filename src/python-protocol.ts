@@ -34,7 +34,7 @@ export function parsePythonHelperResponse(
 		? envelope.error.message
 		: `Python helper on ${alias} failed with exit code ${exitCode}`;
 	if (code === "E_EDIT") throw new Error(message);
-	if (code === "E_REMOTE_FILE_CHANGED" || code === "E_REMOTE_METADATA" || code === "E_REMOTE_HELPER") {
+	if (code === "E_REMOTE_FILE_CHANGED" || code === "E_REMOTE_METADATA" || code === "E_REMOTE_ENCODING" || code === "E_REMOTE_SIZE" || code === "E_REMOTE_HELPER") {
 		throw new RemoteCallError(code, message);
 	}
 	throw new RemoteCallError("E_REMOTE_HELPER", message);

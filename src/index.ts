@@ -29,8 +29,8 @@ async function runCommand(args: string, ctx: ExtensionCommandContext, manager: H
 					ctx.ui.notify("Usage: /remote-call status <ssh-alias>", "warning");
 					return;
 				}
-				const connection = await manager.get(host);
-				ctx.ui.notify(JSON.stringify(connection.facts, null, 2), "info");
+				const status = manager.list().find(entry => entry.host === host);
+				ctx.ui.notify(status ? JSON.stringify(status, null, 2) : "Unknown host: " + host, status ? "info" : "warning");
 				return;
 			}
 			case "disconnect":

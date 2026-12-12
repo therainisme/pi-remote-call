@@ -66,10 +66,9 @@ export class ConnectionDiagnosticLog {
 		this.observe({ hop: host, stage, status: "failed" });
 	}
 
-	checks(host: string, succeeded = false): Record<ConnectionDiagnosticStage, boolean | null> {
+	checks(host: string): Record<ConnectionDiagnosticStage, boolean | null> {
 		const events = this.stages.reverse();
 		return Object.fromEntries(CONNECTION_DIAGNOSTIC_STAGES.map((stage) => {
-			if (succeeded) return [stage, true];
 			const event = events.find((candidate) => candidate.hop === host && candidate.stage === stage);
 			return [stage, event?.status === "passed" ? true : event?.status === "failed" ? false : null];
 		})) as Record<ConnectionDiagnosticStage, boolean | null>;

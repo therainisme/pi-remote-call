@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, lstatSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -168,5 +169,44 @@ test("Python helper follows symlinks and preserves ordinary file metadata", { sk
 		assert.equal(statSync(target).mode & 0o777, 0o640);
 		assert.equal(statSync(target).uid, original.uid);
 		assert.equal(statSync(target).gid, original.gid);
+	});
+});
+
+test("fast read stops after the requested page without reporting a false total", pythonOptions, () => {
+	withTempDir(directory => {
+		const path = join(directory, "fast.txt");
+		writeFileSync(path, "one\ntwo\nthree\nfour\nfive");
+		const { result } = invoke({ operation: "read", path, offset: 2, limit: 1, fast: true }).envelope;
+		assert.equal(result.content, "two");
+		assert.equal(result.partial, true);
+		assert.equal(result.totalFileLines, 3);
+		const output = formatPythonRead(path, 2, 1, result).structuredContent;
+		assert.match(output, /offset=3/);
+		assert.doesNotMatch(output, /of 3|1 more/);
+	});
+});
+
+test("invalid UTF-8 and oversized edits leave the original bytes intact", pythonOptions, () => {
+	withTempDir(directory => {
+		const path = join(directory, "file");
+		for (const [bytes, code] of [[Buffer.from([65, 255]), "E_REMOTE_ENCODING"], [Buffer.alloc(8388609, 65), "E_REMOTE_SIZE"]] as const) {
+			writeFileSync(path, bytes);
+			const { error } = invoke({ operation: "edit", path, edits: [{ oldText: "A", newText: "B" }] }).envelope;
+			assert.equal(error.code, code);
+			assert.ok(bytes.equals(readFileSync(path)));
+		}
+	});
+});
+
+test("a competing writer's lock is never stolen or removed", pythonOptions, () => {
+	withTempDir(directory => {
+		const path = join(directory, "file");
+		const lock = join(directory, ".pi-remote-call-" + createHash("sha256").update("file").digest("hex") + ".lock");
+		writeFileSync(path, "original");
+		writeFileSync(lock, "held");
+		const { error } = invoke({ operation: "write", path, content: "bad" }).envelope;
+		assert.equal(error.code, "E_REMOTE_FILE_CHANGED");
+		assert.equal(readFileSync(lock, "utf8"), "held");
+		assert.equal(readFileSync(path, "utf8"), "original");
 	});
 });

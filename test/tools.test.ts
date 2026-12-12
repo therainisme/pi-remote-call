@@ -42,7 +42,7 @@ test("remote_hosts diagnose returns the failed stage and a sanitized error", asy
 	const manager = {
 		config: { version: 1, hosts: ["alpha"] },
 		list: () => [{ host: "alpha", connected: false }],
-		get: async (host: string, observer?: ConnectionDiagnosticObserver) => {
+		diagnose: async (host: string, observer?: ConnectionDiagnosticObserver) => {
 			observer?.({ hop: host, stage: "sshConfig", status: "started" });
 			observer?.({ hop: host, stage: "sshConfig", status: "passed" });
 			observer?.({ hop: host, stage: "transport", status: "started", transport: "direct" });

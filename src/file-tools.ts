@@ -2,7 +2,9 @@ import { posix } from "node:path";
 import { createTwoFilesPatch, FILE_HEADERS_ONLY, structuredPatch } from "diff";
 import type { EditOperations, EditToolDetails, ReadOperations, WriteOperations } from "@earendil-works/pi-coding-agent";
 import { resolveRemotePath } from "./remote-path.ts";
-import { unknownRemoteFileOutcome } from "./errors.ts";
+import { isUtf8 } from "node:buffer";
+import { MAX_EDIT_BYTES } from "./sftp.ts";
+import { RemoteCallError, unknownRemoteFileOutcome } from "./errors.ts";
 
 export interface ExactEdit {
 	oldText: string;
@@ -178,7 +180,10 @@ export async function editRemoteFile(
 		throw new Error(`Could not edit file: ${inputPath}. ${code}.`, { cause: error });
 	}
 	throwIfAborted(signal);
-	const raw = (await operations.readFile(path)).toString("utf8");
+	const bytes = await operations.readFile(path);
+	if (bytes.length > MAX_EDIT_BYTES) throw new RemoteCallError("E_REMOTE_SIZE", "Edit input exceeds 8 MiB");
+	if (!isUtf8(bytes)) throw new RemoteCallError("E_REMOTE_ENCODING", "Cannot edit non-UTF-8 file: " + path);
+	const raw = bytes.toString("utf8");
 	throwIfAborted(signal);
 	const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
 	const original = bom ? raw.slice(1) : raw;

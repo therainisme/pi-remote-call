@@ -1,17 +1,14 @@
-import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { posix } from "node:path";
+import { executeRemote, openChannel } from "./command.ts";
+import { PythonRunner } from "./python-runner.ts";
+import { readFile } from "node:fs/promises";
 import type { Duplex } from "node:stream";
 import { Client, type ClientChannel, type ConnectConfig, type ServerHostKeyAlgorithm, type SFTPWrapper } from "ssh2";
 import type { BashOperations, EditOperations, ReadOperations, WriteOperations } from "@earendil-works/pi-coding-agent";
 import { asRemoteCallError, RemoteCallError, unknownRemoteFileOutcome } from "./errors.ts";
-import { ExitMarkerFilter } from "./exit-marker.ts";
 import { loadKnownHostEntries, selectServerHostKeyAlgorithms, verifyKnownHostKey, type KnownHostEntry } from "./host-key.ts";
 import type { PythonFileRequest } from "./python-files.ts";
-import { PYTHON_HELPER_BYTES, PYTHON_HELPER_SHA256, PYTHON_HELPER_SOURCE, helperCacheErrorMessage, pythonHelperCachePath } from "./remote-helper.ts";
-import { parsePythonHelperResponse } from "./python-protocol.ts";
 import { openProxyCommand, parseProxyJumpDestination } from "./proxy.ts";
-import { remoteCommandScript, shellQuote } from "./remote-path.ts";
 import { resolveSshConfig, type EffectiveSshConfig } from "./ssh-config.ts";
 import type { ConnectionDiagnosticObserver } from "./diagnostics.ts";
 import {
@@ -20,11 +17,10 @@ import {
 	sftpMkdirP,
 	sftpReadFile,
 	sftpRealpath,
-	sftpLstat,
-	sftpSetStat,
-	sftpUnlink,
 	sftpWriteFileAtomic,
-	sftpWriteNewFile,
+	readForEdit,
+	withMutationLock,
+	type Snapshot,
 } from "./sftp.ts";
 
 export interface RemoteHostFacts {
@@ -43,30 +39,7 @@ type AuthAttempt =
 	| { kind: "agent"; agent: string; label: string }
 	| { kind: "privateKey"; privateKey: Buffer; label: string };
 
-export function watchdogScript(command: string, cwd: string, completionMarker?: string): string {
-	return `set -m
-${remoteCommandScript(`bash -c ${shellQuote(command)} </dev/null &`, cwd)}
-command_pid=$!
-(
-  while IFS= read -r _; do :; done
-  kill -TERM -- "-$command_pid" 2>/dev/null
-  sleep 2
-  kill -KILL -- "-$command_pid" 2>/dev/null
-) &
-watchdog_pid=$!
-set +m
-wait "$command_pid"
-status=$?
-disown %2 2>/dev/null
-kill "$watchdog_pid" 2>/dev/null
-${completionMarker ? `printf '\\n%s:%s\\n' ${shellQuote(completionMarker)} "$status" >&2\n` : ""}exit "$status"
-`;
-}
-
-async function openChannel(client: Client, command: string): Promise<ClientChannel> {
-	return new Promise((resolve, reject) => client.exec(command, (error, channel) => (error ? reject(error) : resolve(channel))));
-}
-
+export { watchdogScript } from "./command.ts";
 export function hostProbeScript(): string {
 	return `python_path=
 python_version=
@@ -110,9 +83,21 @@ async function connectWithAttempt(
 	sock?: Duplex,
 	hostKeyAlgorithms?: ServerHostKeyAlgorithm[],
 	observer?: ConnectionDiagnosticObserver,
+	signal?: AbortSignal,
 ): Promise<Client> {
 	return new Promise((resolve, reject) => {
+		signal?.throwIfAborted();
 		const client = new Client();
+		const abort = () => {
+			client.destroy();
+			sock?.destroy();
+			reject(signal?.reason);
+		};
+		signal?.addEventListener("abort", abort, { once: true });
+		client.once("close", () => {
+			signal?.removeEventListener("abort", abort);
+			if (!settled) reject(new Error("Connection closed before authentication"));
+		});
 		let hostKeyError: RemoteCallError | undefined;
 		let settled = false;
 		const options: ConnectConfig = {
@@ -157,7 +142,13 @@ async function connectWithAttempt(
 			client.on("error", () => undefined);
 			resolve(client);
 		});
-		client.connect(options);
+		try {
+			client.connect(options);
+		} catch (error) {
+			signal?.removeEventListener("abort", abort);
+			sock?.destroy();
+			reject(error);
+		}
 	});
 }
 
@@ -211,6 +202,7 @@ async function connectClient(
 	stack: string[] = [],
 	via?: () => Promise<Duplex>,
 	observer?: ConnectionDiagnosticObserver,
+	signal?: AbortSignal,
 ): Promise<ClientTransport> {
 	observer?.({ hop: config.alias, stage: "securityPolicy", status: "started" });
 	if (stack.includes(config.alias)) throw new RemoteCallError("E_SSH_CONFIG", `ProxyJump cycle detected at ${config.alias}`);
@@ -245,7 +237,7 @@ async function connectClient(
 				observer?.({ hop: specification, stage: "sshConfig", status: "passed" });
 				const upstream = previous;
 				const nextVia = upstream ? () => forwardOut(upstream, jumpConfig.host, jumpConfig.port) : undefined;
-				const jump = await connectClient(jumpConfig, resolver, [...stack, config.alias], nextVia, observer);
+				const jump = await connectClient(jumpConfig, resolver, [...stack, config.alias], nextVia, observer, signal);
 				parents.push(...jump.parents, jump.client);
 				previous = jump.client;
 			}
@@ -275,9 +267,10 @@ async function connectClient(
 		let lastError: unknown;
 		for (const attempt of attempts) {
 			try {
-			observer?.({ hop: config.alias, stage: "transport", status: "started", transport: transportKind });
+				signal?.throwIfAborted();
+				observer?.({ hop: config.alias, stage: "transport", status: "started", transport: transportKind });
 				const sock = socketFactory ? await socketFactory() : undefined;
-				const client = await connectWithAttempt(config, knownHosts, attempt, sock, hostKeyAlgorithms, observer);
+				const client = await connectWithAttempt(config, knownHosts, attempt, sock, hostKeyAlgorithms, observer, signal);
 				return { client, parents };
 			} catch (error) {
 				lastError = error;
@@ -303,7 +296,7 @@ export class SshConnection {
 	readonly facts: RemoteHostFacts;
 	onClose?: () => void;
 	private closed = false;
-	private helperReady?: Promise<string | undefined>;
+	private readonly python = new PythonRunner(this);
 
 	private constructor(
 		readonly client: Client,
@@ -320,15 +313,15 @@ export class SshConnection {
 		});
 	}
 
-	static async connect(alias: string, observer?: ConnectionDiagnosticObserver): Promise<SshConnection> {
+	static async connect(alias: string, observer?: ConnectionDiagnosticObserver, signal?: AbortSignal): Promise<SshConnection> {
 		observer?.({ hop: alias, stage: "sshConfig", status: "started" });
-		const config = await resolveSshConfig(alias);
+		const config = await resolveSshConfig(alias, undefined, signal);
 		observer?.({ hop: alias, stage: "sshConfig", status: "passed" });
-		return this.connectResolved(config, defaultJumpResolver, observer);
+		return this.connectResolved(config, spec => resolveSshConfig(spec, parseProxyJumpDestination(spec), signal), observer, signal);
 	}
 
-	static async connectResolved(config: EffectiveSshConfig, resolver: SshConfigResolver = defaultJumpResolver, observer?: ConnectionDiagnosticObserver): Promise<SshConnection> {
-		const { client, parents } = await connectClient(config, resolver, [], undefined, observer);
+	static async connectResolved(config: EffectiveSshConfig, resolver: SshConfigResolver = defaultJumpResolver, observer?: ConnectionDiagnosticObserver, signal?: AbortSignal): Promise<SshConnection> {
+		const { client, parents } = await connectClient(config, resolver, [], undefined, observer, signal);
 		try {
 			observer?.({ hop: config.alias, stage: "sftp", status: "started" });
 			const sftp = await new Promise<SFTPWrapper>((resolve, reject) =>
@@ -370,9 +363,25 @@ export class SshConnection {
 		};
 	}
 
-	private async writeSftpFile(path: string, content: string, operation: "write" | "edit"): Promise<void> {
+	private readonly mutations = new Set<string>();
+
+	async mutate<T>(path: string, operation: "write" | "edit", signal: AbortSignal, run: () => Promise<T>) {
+		signal.throwIfAborted();
+		if (this.mutations.has(path)) throw new RemoteCallError("E_REMOTE_FILE_CHANGED", "Concurrent mutation: " + path);
+		this.mutations.add(path);
 		try {
-			await sftpWriteFileAtomic(this.sftp, path, content);
+			if (this.facts.fileMode === "python") return await run();
+			if (operation === "write") await sftpMkdirP(this.sftp, posix.dirname(path));
+			signal.throwIfAborted();
+			return await withMutationLock(this.sftp, path, run);
+		} finally {
+			this.mutations.delete(path);
+		}
+	}
+
+	private async writeSftpFile(path: string, content: string, operation: "write" | "edit", signal?: AbortSignal, snapshot?: Snapshot): Promise<void> {
+		try {
+			await sftpWriteFileAtomic(this.sftp, path, content, false, snapshot, signal);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			if (this.closed || /No response from server|Connection lost|write EPIPE|ECONNRESET|Channel closed/i.test(message)) {
@@ -382,196 +391,32 @@ export class SshConnection {
 		}
 	}
 
-	editOperations(): EditOperations {
+	editOperations(signal?: AbortSignal): EditOperations {
+		let snapshot: Snapshot | undefined;
 		return {
-			readFile: (path) => sftpReadFile(this.sftp, path),
+			readFile: async (path) => {
+				const result = await readForEdit(this.sftp, path, signal);
+				snapshot = result.snapshot;
+				return result.bytes;
+			},
 			access: (path) => sftpAccess(this.sftp, path, true),
-			writeFile: (path, content) => this.writeSftpFile(path, content, "edit"),
+			writeFile: (path, content) => this.writeSftpFile(path, content, "edit", signal, snapshot),
 		};
 	}
 
-	writeOperations(): WriteOperations {
+	writeOperations(signal?: AbortSignal): WriteOperations {
 		return {
-			writeFile: (path, content) => this.writeSftpFile(path, content, "write"),
+			writeFile: (path, content) => this.writeSftpFile(path, content, "write", signal),
 			mkdir: (path) => sftpMkdirP(this.sftp, path),
 		};
 	}
 
-	private async exec(
-		command: string,
-		cwd: string,
-		options: { onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; allowMissingExitStatus?: boolean; fileOperation?: "read" | "write" | "edit" },
-	): Promise<{ exitCode: number | null; missingExitStatus: boolean }> {
-		if (this.closed) throw new RemoteCallError("E_CLOSED", `SSH connection is closed for ${this.facts.alias}`);
-		if (options.signal?.aborted) throw new Error("Operation aborted");
-		const completionMarker = `pi-remote-call-exit-${randomBytes(12).toString("hex")}`;
-		const channel = await openChannel(this.client, `bash -c ${shellQuote(watchdogScript(command, cwd, completionMarker))}`);
-		const marker = new ExitMarkerFilter(completionMarker);
-		const mutatingFileOperation = options.fileOperation === "write" || options.fileOperation === "edit" ? options.fileOperation : undefined;
-		const forwardStderr = (data: Buffer) => {
-			if (data.length > 0) (options.onStderr ?? options.onData)(data);
-		};
-		let exitCode: number | null = null;
-		let exitSeen = false;
-		let timedOut = false;
-		let settled = false;
-		let forceTimer: NodeJS.Timeout | undefined;
-		let stopping = false;
-		const stopRemote = () => {
-			if (stopping || settled) return;
-			stopping = true;
-			channel.eof();
-			forceTimer = setTimeout(() => channel.close(), 3_000);
-		};
-		const timer = options.timeout ? setTimeout(() => {
-			timedOut = true;
-			stopRemote();
-		}, options.timeout * 1000) : undefined;
-		const onAbort = () => stopRemote();
-		options.signal?.addEventListener("abort", onAbort, { once: true });
-		if (options.signal?.aborted) onAbort();
-		channel.stdout.on("data", options.onData);
-		channel.stderr.on("data", (data: Buffer) => forwardStderr(marker.push(data)));
-		channel.on("exit", (code: number | null) => {
-			exitSeen = true;
-			exitCode = typeof code === "number" ? code : null;
-		});
-		return new Promise((resolve, reject) => {
-			channel.once("error", (error: Error) => {
-				if (settled) return;
-				forwardStderr(marker.finish());
-				settled = true;
-				if (timer) clearTimeout(timer);
-				if (forceTimer) clearTimeout(forceTimer);
-				options.signal?.removeEventListener("abort", onAbort);
-				reject(mutatingFileOperation
-					? unknownRemoteFileOutcome(this.facts.alias, mutatingFileOperation, error)
-					: asRemoteCallError(error, "E_DISCONNECTED", `Remote command on ${this.facts.alias} failed; its outcome is unknown`));
-			});
-			channel.once("close", () => {
-				if (settled) return;
-				forwardStderr(marker.finish());
-				settled = true;
-				if (timer) clearTimeout(timer);
-				if (forceTimer) clearTimeout(forceTimer);
-				options.signal?.removeEventListener("abort", onAbort);
-				if (options.signal?.aborted || timedOut) {
-					const cause = new Error(options.signal?.aborted ? "Operation aborted" : `timeout:${options.timeout}`);
-					if (mutatingFileOperation) reject(unknownRemoteFileOutcome(this.facts.alias, mutatingFileOperation, cause));
-					else if (options.signal?.aborted) reject(new Error("aborted"));
-					else reject(new Error(`timeout:${options.timeout}`));
-				} else if (!exitSeen && marker.status !== undefined) resolve({ exitCode: marker.status, missingExitStatus: false });
-				else if (!exitSeen && options.allowMissingExitStatus) resolve({ exitCode: null, missingExitStatus: true });
-				else if (!exitSeen) {
-					const error = new RemoteCallError("E_DISCONNECTED", `Remote command on ${this.facts.alias} ended without an exit status or completion marker; its outcome is unknown`);
-					reject(mutatingFileOperation ? unknownRemoteFileOutcome(this.facts.alias, mutatingFileOperation, error) : error);
-				} else if (exitCode === null && mutatingFileOperation) {
-					reject(unknownRemoteFileOutcome(this.facts.alias, mutatingFileOperation, new Error("Remote helper terminated without a numeric exit code")));
-				} else resolve({ exitCode, missingExitStatus: false });
-			});
-		});
+	exec(command: string, cwd: string, options: Parameters<typeof executeRemote>[3]) {
+		return executeRemote(this, command, cwd, options);
 	}
 
-	private async verifyPythonHelper(path: string): Promise<boolean> {
-		const python = this.facts.python;
-		if (!python) return false;
-		const stdoutChunks: Buffer[] = [];
-		const source = "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],\"rb\").read()).hexdigest())";
-		try {
-			const { exitCode } = await this.exec(`${shellQuote(python.path)} -c ${shellQuote(source)} ${shellQuote(path)}`, this.facts.home, {
-				onData: (data) => stdoutChunks.push(Buffer.from(data)),
-				onStderr: () => undefined,
-			});
-			return exitCode === 0 && Buffer.concat(stdoutChunks).toString("utf8").trim() === PYTHON_HELPER_SHA256;
-		} catch {
-			return false;
-		}
-	}
-
-	private preparePythonHelper(): Promise<string | undefined> {
-		if (!this.helperReady) {
-			this.helperReady = (async () => {
-				const cachePath = pythonHelperCachePath(this.facts.home);
-				const cacheDirectory = posix.dirname(cachePath);
-				let stage = "inspect cache";
-				try {
-					const cached = await sftpLstat(this.sftp, cachePath).catch(() => undefined);
-					if (cached?.isFile() && cached.size === PYTHON_HELPER_BYTES && (cached.mode & 0o077) === 0) {
-						stage = "verify cached helper";
-						if (await this.verifyPythonHelper(cachePath)) {
-							this.facts.helperCache = "hit";
-							delete this.facts.helperCacheError;
-							return cachePath;
-						}
-					}
-					stage = "create cache directory";
-					await sftpMkdirP(this.sftp, cacheDirectory);
-					await sftpSetStat(this.sftp, cacheDirectory, { mode: 0o700 });
-					stage = "install helper";
-					await sftpWriteFileAtomic(this.sftp, cachePath, PYTHON_HELPER_SOURCE, true);
-					await sftpSetStat(this.sftp, cachePath, { mode: 0o600 });
-					stage = "verify installed helper";
-					if (!await this.verifyPythonHelper(cachePath)) throw new Error("Cached helper hash verification failed");
-					this.facts.helperCache = "installed";
-					delete this.facts.helperCacheError;
-					return cachePath;
-				} catch (error) {
-					this.facts.helperCache = "inline";
-					this.facts.helperCacheError = helperCacheErrorMessage(stage, error, this.facts.home);
-					return undefined;
-				}
-			})();
-		}
-		return this.helperReady;
-	}
-
-	async runPythonFileOperation(request: PythonFileRequest, signal?: AbortSignal): Promise<unknown> {
-		const python = this.facts.python;
-		if (!python) throw new RemoteCallError("E_REMOTE_HELPER", `Python 3 is not available for ${this.facts.alias}`);
-		if (this.closed) throw new RemoteCallError("E_CLOSED", `SSH connection is closed for ${this.facts.alias}`);
-		if (signal?.aborted) throw new Error("Operation aborted");
-		const helperPath = await this.preparePythonHelper();
-		if (signal?.aborted) throw new Error("Operation aborted");
-		const requestPath = posix.join("/tmp", `pi-remote-call-${process.pid}-${randomBytes(12).toString("hex")}.json`);
-		let requestCreated = false;
-		let remoteCleanup = false;
-		try {
-			await sftpWriteNewFile(this.sftp, requestPath, JSON.stringify(request));
-			requestCreated = true;
-			if (signal?.aborted) throw new Error("Operation aborted");
-			const stdoutChunks: Buffer[] = [];
-			const stderrChunks: Buffer[] = [];
-			const helperCommand = helperPath
-				? `${shellQuote(python.path)} ${shellQuote(helperPath)} ${shellQuote(requestPath)}`
-				: `${shellQuote(python.path)} -c ${shellQuote(PYTHON_HELPER_SOURCE)} ${shellQuote(requestPath)}`;
-			const command = `${helperCommand}; helper_status=$?; rm -f -- ${shellQuote(requestPath)}; exit "$helper_status"`;
-			const { exitCode, missingExitStatus } = await this.exec(command, this.facts.home, {
-				onData: (data) => stdoutChunks.push(Buffer.from(data)),
-				onStderr: (data) => stderrChunks.push(Buffer.from(data)),
-				signal,
-				allowMissingExitStatus: true,
-				fileOperation: request.operation,
-			});
-			remoteCleanup = !missingExitStatus;
-			try {
-				return parsePythonHelperResponse(
-					this.facts.alias,
-					Buffer.concat(stdoutChunks).toString("utf8"),
-					Buffer.concat(stderrChunks).toString("utf8"),
-					exitCode,
-					missingExitStatus,
-				);
-			} catch (error) {
-				const untrustworthy = error instanceof RemoteCallError
-					&& (error.code === "E_DISCONNECTED" || (error.code === "E_REMOTE_HELPER" && /returned invalid output/.test(error.message)));
-				if (request.operation !== "read" && untrustworthy) {
-					throw unknownRemoteFileOutcome(this.facts.alias, request.operation, error);
-				}
-				throw error;
-			}
-		} finally {
-			if (requestCreated && !remoteCleanup) await sftpUnlink(this.sftp, requestPath).catch(() => undefined);
-		}
+	runPythonFileOperation(request: PythonFileRequest, signal?: AbortSignal) {
+		return this.python.run(request, signal);
 	}
 
 	close(): void {

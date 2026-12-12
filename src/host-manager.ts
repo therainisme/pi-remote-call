@@ -2,17 +2,20 @@ import { assertKnownHost, type RemoteCallConfig } from "./config.ts";
 import { asRemoteCallError } from "./errors.ts";
 import { SshConnection } from "./transport.ts";
 
+import { waitFor } from "./deadline.ts";
 import type { ConnectionDiagnosticObserver } from "./diagnostics.ts";
 interface HostEntry {
 	pending?: Promise<SshConnection>;
 	connection?: SshConnection;
-	cancelled?: boolean;
+	controller: AbortController;
+	users: number;
+	idle?: NodeJS.Timeout;
 }
 
 export class HostManager {
 	private readonly entries = new Map<string, HostEntry>();
 
-	constructor(readonly config: RemoteCallConfig) {}
+	constructor(readonly config: RemoteCallConfig, private readonly idleMs = 300_000) {}
 
 	list(): Array<{ host: string; connected: boolean; home?: string; hostname?: string; user?: string; platform?: string; fileMode?: "python" | "sftp"; pythonVersion?: string; helperCache?: "hit" | "installed" | "inline"; helperCacheError?: string }> {
 		return this.config.hosts.map((host) => {
@@ -36,49 +39,71 @@ export class HostManager {
 		});
 	}
 
-	async get(host: string, observer?: ConnectionDiagnosticObserver): Promise<SshConnection> {
-		assertKnownHost(this.config, host);
-		const existing = this.entries.get(host);
-		if (existing?.connection?.isOpen) return existing.connection;
-		if (existing?.pending) return existing.pending;
-		const entry: HostEntry = {};
-		const pending = SshConnection.connect(host, observer)
-			.then((connection) => {
-				entry.pending = undefined;
-				if (entry.cancelled) {
-					connection.close();
-					throw new Error(`Connection attempt cancelled for ${host}`);
-				}
-				entry.connection = connection;
-				connection.onClose = () => {
-					if (this.entries.get(host) === entry) this.entries.delete(host);
-				};
-				return connection;
-			})
-			.catch((error) => {
-				if (this.entries.get(host) === entry) this.entries.delete(host);
-				throw asRemoteCallError(error, "E_CONNECT", `Cannot connect to ${host}`);
-			});
-		entry.pending = pending;
+	private open(host: string): HostEntry {
+		const entry: HostEntry = { users: 0, controller: new AbortController() };
 		this.entries.set(host, entry);
-		return pending;
+		const remove = () => {
+			clearTimeout(entry.idle);
+			if (this.entries.get(host) === entry) this.entries.delete(host);
+		};
+		entry.pending = SshConnection.connect(host, undefined, entry.controller.signal).then(connection => {
+			if (entry.controller.signal.aborted) {
+				connection.close();
+				throw new Error("Connection attempt cancelled for " + host);
+			}
+			entry.connection = connection;
+			entry.pending = undefined;
+			connection.onClose = remove;
+			return connection;
+		}).catch(error => {
+			remove();
+			throw asRemoteCallError(error, "E_CONNECT", "Cannot connect to " + host);
+		});
+		return entry;
+	}
+
+	async use<T>(host: string, signal: AbortSignal | undefined, run: (connection: SshConnection) => Promise<T>): Promise<T> {
+		assertKnownHost(this.config, host);
+		signal?.throwIfAborted();
+		const entry = this.entries.get(host) ?? this.open(host);
+		clearTimeout(entry.idle);
+		entry.users++;
+		try {
+			const connection = entry.connection ?? await waitFor(entry.pending!, signal);
+			signal?.throwIfAborted();
+			return await run(connection);
+		} finally {
+			entry.users--;
+			if (!entry.users && this.entries.get(host) === entry) {
+				if (entry.pending) this.close(host);
+				else entry.idle = setTimeout(() => this.close(host), this.idleMs).unref();
+			}
+		}
+	}
+
+	// Never reuse a pooled or in-flight connection for a live diagnostic.
+	async diagnose(host: string, observer: ConnectionDiagnosticObserver, signal?: AbortSignal) {
+		assertKnownHost(this.config, host);
+		signal?.throwIfAborted();
+		const pending = SshConnection.connect(host, observer, signal).then(connection => {
+			connection.close();
+			return connection.facts;
+		});
+		return waitFor(pending, signal);
 	}
 
 	close(host: string): boolean {
 		assertKnownHost(this.config, host);
 		const entry = this.entries.get(host);
 		if (!entry) return false;
-		entry.cancelled = true;
 		this.entries.delete(host);
+		clearTimeout(entry.idle);
+		entry.controller.abort();
 		entry.connection?.close();
 		return true;
 	}
 
 	closeAll(): void {
-		for (const entry of this.entries.values()) {
-			entry.cancelled = true;
-			entry.connection?.close();
-		}
-		this.entries.clear();
+		for (const host of this.entries.keys()) this.close(host);
 	}
 }

@@ -11,6 +11,9 @@ export type RemoteCallErrorCode =
 	| "E_REMOTE_HELPER"
 	| "E_REMOTE_FILE_CHANGED"
 	| "E_REMOTE_FILE_UNKNOWN"
+	| "E_REMOTE_ENCODING"
+	| "E_REMOTE_SIZE"
+	| "E_TIMEOUT"
 	| "E_REMOTE_METADATA"
 	| "E_CLOSED";
 

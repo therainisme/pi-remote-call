@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0 - 2026-12-12
+
+- Reject invalid UTF-8 and edit inputs over 8 MiB. SFTP checks for symlinks, metadata and content changes before replacement. Both modes use per-target locks.
+- File tools have a 120-second default deadline. Timeout, offset and limit now require positive integers. Python text reads accept optional fast pagination.
+- Live diagnostics always run on a new connection. Shared setup supports individual cancellation and idle sessions expire after five minutes.
+- Split SSH execution, Python requests and cache management. Pin direct dependencies and propose updates with Dependabot.
+- Test the packed extension on Pi 1.7.0 and latest; expand CI to Node 22/24 and Python 3.8/3.12.
+
+See README for limits, interrupted-write recovery and stale lock handling.
 ## 0.3.4 - 2026-11-29
 
 ### Added

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One-shot file helper for pi-remote-call. Standard library only."""
 
+from contextlib import contextmanager
 import difflib
 import hashlib
 import json
@@ -10,6 +11,7 @@ import stat
 import sys
 import tempfile
 
+MAX_EDIT_BYTES = 8 * 1024 * 1024
 MAX_LINES = 2000
 MAX_BYTES = 50 * 1024
 
@@ -174,6 +176,9 @@ def read_operation(request):
     path = request["path"]
     offset = request.get("offset")
     limit = request.get("limit")
+    fast = request.get("fast", False)
+    if fast:
+        limit = min(limit or MAX_LINES, MAX_LINES)
     start = max(0, offset - 1) if offset is not None else 0
     end = start + limit if limit is not None else None
 
@@ -234,7 +239,11 @@ def read_operation(request):
             last_had_newline = raw.endswith(b"\n")
             if last_had_newline:
                 raw = raw[:-1]
-            consider(actual_lines, raw.decode("utf-8", "replace"))
+            if actual_lines > start and (end is None or actual_lines <= end):
+                consider(actual_lines, raw.decode("utf-8", "replace"))
+            # A newline implies another logical line (possibly empty at EOF).
+            if fast and (actual_lines >= end or not storing):
+                break
 
     total_file_lines = actual_lines
     if actual_lines == 0 or last_had_newline:
@@ -244,6 +253,7 @@ def read_operation(request):
     return {
         "content": "\n".join(stored_lines),
         "totalFileLines": total_file_lines,
+        "partial": fast and last_had_newline and (actual_lines >= end or not storing),
         "selectedLines": selected_lines,
         "selectedBytes": selected_bytes,
         "firstLineBytes": first_line_bytes,
@@ -367,6 +377,25 @@ def atomic_write(path, data, expected_hash=None, expected_stat=None):
                 pass
 
 
+@contextmanager
+def mutation_lock(path):
+    # Match the SFTP guard, including when two aliases share the same directory.
+    digest = hashlib.sha256(os.fsencode(os.path.basename(path))).hexdigest()
+    lock = os.path.join(os.path.dirname(path), ".pi-remote-call-" + digest + ".lock")
+    try:
+        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise HelperError("E_REMOTE_FILE_CHANGED", "Concurrent write or stale lock: " + lock)
+    try:
+        os.close(descriptor)
+        yield
+    finally:
+        try:
+            os.unlink(lock)
+        except OSError:
+            pass  # Do not mask a confirmed replacement.
+
+
 def write_operation(request):
     path = resolve_target(request["path"])
     atomic_write(path, request["content"].encode("utf-8"))
@@ -378,10 +407,15 @@ def edit_operation(request):
     original_stat = os.stat(path)
     validate_existing_file(path, original_stat)
     with open(path, "rb") as source:
-        raw = source.read()
+        raw = source.read(MAX_EDIT_BYTES + 1)
+    if len(raw) > MAX_EDIT_BYTES:
+        raise HelperError("E_REMOTE_SIZE", "Edit input exceeds 8 MiB: " + path)
 
     original_hash = hashlib.sha256(raw).hexdigest()
-    text = raw.decode("utf-8", "replace")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HelperError("E_REMOTE_ENCODING", "Cannot edit non-UTF-8 file: " + path)
     bom = "\ufeff" if text.startswith("\ufeff") else ""
     original = text[1:] if bom else text
     display_path = request.get("displayPath", request["path"])
@@ -396,10 +430,15 @@ def handle(request):
     operation = request.get("operation")
     if operation == "read":
         return read_operation(request)
-    if operation == "write":
-        return write_operation(request)
-    if operation == "edit":
-        return edit_operation(request)
+    if operation in ("write", "edit"):
+        path = resolve_target(request["path"])
+        if operation == "write":
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with mutation_lock(path):
+            if os.path.islink(path):
+                raise HelperError("E_REMOTE_FILE_CHANGED", "Target became a symlink: " + path)
+            locked = dict(request, path=path)
+            return write_operation(locked) if operation == "write" else edit_operation(locked)
     raise HelperError("E_REMOTE_HELPER", "Unknown helper operation: %s" % operation)
 
 

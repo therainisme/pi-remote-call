@@ -4,6 +4,7 @@ import {
 	defineTool,
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
+import { fileDeadline, validateNumber } from "./deadline.ts";
 import { Type } from "typebox";
 import { editRemoteFile, remoteReadOperations, writeRemoteFile } from "./file-tools.ts";
 import type { HostManager } from "./host-manager.ts";
@@ -26,6 +27,7 @@ function textResult(text: string, details: unknown) {
 
 export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): void {
 	const hostSchema = Type.Unsafe<string>({ type: "string", enum: manager.config.hosts, description: "SSH alias from the configured hosts[] allowlist" });
+	const timeoutSchema = Type.Optional(Type.Integer({ minimum: 1, maximum: 86400, description: "Timeout in seconds; files default to 120" }));
 	const cwdSchema = Type.Optional(Type.String({ description: "Remote working directory; defaults to ~" }));
 	const bashOutputSchema = createBashTool(process.cwd()).outputSchema;
 	const readOutputSchema = createReadTool(process.cwd()).outputSchema;
@@ -46,16 +48,16 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 		}),
 		namespace,
 		annotations: { readOnlyHint: true, openWorldHint: true },
-		async execute(_id, { action, host }) {
+		async execute(_id, { action, host }, signal) {
 			if (action === "diagnose") {
 				if (!host) throw new Error("host is required when action=diagnose");
 				const diagnostics = new ConnectionDiagnosticLog();
 				try {
-					const connection = await manager.get(host, diagnostics.observe);
+					const facts = await manager.diagnose(host, diagnostics.observe, signal);
 					const details = {
 						ok: true,
-						...connection.facts,
-						checks: diagnostics.checks(host, true),
+						...facts,
+						checks: diagnostics.checks(host),
 						stages: diagnostics.stages,
 					};
 					return textResult(JSON.stringify(details, null, 2), details);
@@ -90,19 +92,21 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 			host: hostSchema,
 			command: Type.String({ description: "Bash command to execute remotely" }),
 			cwd: cwdSchema,
-			timeout: Type.Optional(Type.Number({ description: "Timeout in seconds" })),
+			timeout: timeoutSchema,
 		}),
 		outputSchema: bashOutputSchema,
 		namespace,
 		annotations: { destructiveHint: true, openWorldHint: true },
 		async execute(id, { host, command, cwd, timeout }, signal, onUpdate) {
-			const connection = await manager.get(host);
-			const remoteCwd = resolveRemotePath(connection.facts.home, cwd ?? "~");
-			const tool = createBashTool(remoteCwd, {
-				operations: connection.bashOperations(),
-				exposeSessionEnvironment: false,
+			validateNumber("timeout", timeout);
+			return manager.use(host, signal, async connection => {
+				const remoteCwd = resolveRemotePath(connection.facts.home, cwd ?? "~");
+				const tool = createBashTool(remoteCwd, {
+					operations: connection.bashOperations(),
+					exposeSessionEnvironment: false,
+				});
+				return tool.execute(id, { command, timeout }, signal, onUpdate);
 			});
-			return tool.execute(id, { command, timeout }, signal, onUpdate);
 		},
 	}));
 
@@ -116,20 +120,27 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 			host: hostSchema,
 			path: Type.String({ description: "Remote absolute path, ~/path, or path relative to cwd" }),
 			cwd: cwdSchema,
-			offset: Type.Optional(Type.Number({ description: "1-based starting line" })),
-			limit: Type.Optional(Type.Number({ description: "Maximum lines to read" })),
+			timeout: timeoutSchema,
+			fast: Type.Optional(Type.Boolean({ description: "Stop after one page instead of counting all lines (Python text only)" })),
+			offset: Type.Optional(Type.Integer({ minimum: 1, maximum: 2147483647, description: "1-based starting line" })),
+			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2147483647, description: "Maximum lines to read" })),
 		}),
 		outputSchema: readOutputSchema,
 		namespace,
 		annotations: { readOnlyHint: true, openWorldHint: true },
-		async execute(id, { host, path, cwd, offset, limit }, signal, onUpdate) {
-			const connection = await manager.get(host);
-			const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
-			if (connection.facts.fileMode === "python" && !detectImageMimeType(absolutePath) && supportsPythonReadRange(offset, limit)) {
-				return pythonReadFile(connection, absolutePath, offset, limit, signal);
-			}
-			const tool = createReadTool("/", { operations: remoteReadOperations(connection.readOperations()) });
-			return tool.execute(id, { path: absolutePath, offset, limit }, signal, onUpdate);
+		async execute(id, { host, path, cwd, offset, limit, timeout, fast }, signal, onUpdate) {
+			validateNumber("offset", offset);
+			validateNumber("limit", limit);
+			return fileDeadline(host, "read", timeout, signal, (signal) =>
+				manager.use(host, signal, async connection => {
+					const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
+					if (connection.facts.fileMode === "python" && !detectImageMimeType(absolutePath) && supportsPythonReadRange(offset, limit)) {
+						return pythonReadFile(connection, absolutePath, offset, limit, signal, fast);
+					}
+					if (fast) throw new Error("fast requires Python text mode");
+					const tool = createReadTool("/", { operations: remoteReadOperations(connection.readOperations()) });
+					return tool.execute(id, { path: absolutePath, offset, limit }, signal, onUpdate);
+				}));
 		},
 	}));
 
@@ -144,16 +155,23 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 			path: Type.String({ description: "Remote absolute path, ~/path, or path relative to cwd" }),
 			content: Type.String(),
 			cwd: cwdSchema,
+			timeout: timeoutSchema,
 		}),
 		namespace,
 		annotations: { destructiveHint: true, openWorldHint: true },
-		async execute(id, { host, path, content, cwd }, signal, onUpdate) {
-			const connection = await manager.get(host);
-			const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
-			if (connection.facts.fileMode === "python") {
-				return pythonWriteFile(connection, absolutePath, content, signal, path);
-			}
-			return writeRemoteFile(connection.facts.home, cwd ?? "~", path, content, connection.writeOperations(), signal, host);
+		async execute(id, { host, path, content, cwd, timeout }, signal, onUpdate) {
+			return fileDeadline(host, "write", timeout, signal, (signal, mutating) =>
+				manager.use(host, signal, async connection => {
+					const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
+					return connection.mutate(absolutePath, "write", signal, async () => {
+						signal.throwIfAborted();
+						mutating();
+						if (connection.facts.fileMode === "python") {
+							return pythonWriteFile(connection, absolutePath, content, signal, path);
+						}
+						return writeRemoteFile(connection.facts.home, cwd ?? "~", path, content, connection.writeOperations(signal), signal, host);
+					});
+				}));
 		},
 	}));
 
@@ -167,6 +185,7 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 			host: hostSchema,
 			path: Type.String({ description: "Remote absolute path, ~/path, or path relative to cwd" }),
 			cwd: cwdSchema,
+			timeout: timeoutSchema,
 			edits: Type.Array(Type.Object({
 				oldText: Type.String({ description: "Exact text to replace; it must occur exactly once in the original file" }),
 				newText: Type.String({ description: "Replacement text" }),
@@ -177,13 +196,19 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 		}),
 		namespace,
 		annotations: { destructiveHint: true, openWorldHint: true },
-		async execute(id, { host, path, cwd, edits }, signal, onUpdate) {
-			const connection = await manager.get(host);
-			const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
-			if (connection.facts.fileMode === "python") {
-				return pythonEditFile(connection, absolutePath, edits, signal, path);
-			}
-			return editRemoteFile(connection.facts.home, cwd ?? "~", path, edits, connection.editOperations(), signal, host);
+		async execute(id, { host, path, cwd, edits, timeout }, signal, onUpdate) {
+			return fileDeadline(host, "edit", timeout, signal, (signal, mutating) =>
+				manager.use(host, signal, async connection => {
+					const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
+					return connection.mutate(absolutePath, "edit", signal, async () => {
+						signal.throwIfAborted();
+						mutating();
+						if (connection.facts.fileMode === "python") {
+							return pythonEditFile(connection, absolutePath, edits, signal, path);
+						}
+						return editRemoteFile(connection.facts.home, cwd ?? "~", path, edits, connection.editOperations(signal), signal, host);
+					});
+				}));
 		},
 	}));
 }
