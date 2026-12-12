@@ -11,12 +11,12 @@ function fakeConnection() {
 	channel.eof = () => undefined;
 	channel.close = () => undefined;
 	let command = "";
-	const client = {
+	const client = Object.assign(new EventEmitter(), {
 	exec(value: string, callback: (error: unknown, channel: any) => void) {
 		command = value;
 		callback(undefined, channel);
 	},
-	};
+	});
 	const connection = Object.create(SshConnection.prototype) as any;
 	connection.client = client;
 	connection.closed = false;
@@ -55,4 +55,12 @@ test("an ordinary SSH exit-status remains authoritative", async () => {
 	const result = await pending;
 	assert.equal(result.exitCode, 9);
 	assert.equal(result.missingExitStatus, false);
+});
+
+test("lost SSH client settles a mutation even without a channel close event", async () => {
+	const { connection } = fakeConnection();
+	const pending = connection.exec("helper", "/tmp", { onData: () => undefined, fileOperation: "write" });
+	await new Promise(resolve => setImmediate(resolve));
+	connection.client.emit("close");
+	await assert.rejects(pending, { code: "E_REMOTE_FILE_UNKNOWN" });
 });

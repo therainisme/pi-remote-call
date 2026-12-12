@@ -1,3 +1,4 @@
+import { waitFor } from "./deadline.ts";
 import type { SshConnection } from "./transport.ts";
 import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
@@ -61,7 +62,11 @@ export class PythonRunner {
 				throw error;
 			}
 		} finally {
-			if (requestCreated && !remoteCleanup) await sftpUnlink(this.connection.sftp, requestPath).catch(() => undefined);
+			// A dead SFTP channel may never acknowledge unlink. Cleanup must not
+			// hide an interrupted mutation or turn its error into a hung request.
+			if (requestCreated && !remoteCleanup && this.connection.isOpen) {
+				await waitFor(sftpUnlink(this.connection.sftp, requestPath), AbortSignal.timeout(2000)).catch(() => undefined);
+			}
 		}
 	}
 }

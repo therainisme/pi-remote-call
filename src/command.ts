@@ -70,7 +70,9 @@ export async function executeRemote(
 		exitCode = typeof code === "number" ? code : null;
 	});
 	return new Promise((resolve, reject) => {
-		channel.once("error", (error: Error) => {
+		const disconnected = () => fail(new Error("SSH connection closed"));
+		const fail = (error: Error) => {
+			connection.client.removeListener("close", disconnected);
 			if (settled) return;
 			forwardStderr(marker.finish());
 			settled = true;
@@ -80,8 +82,11 @@ export async function executeRemote(
 			reject(mutatingFileOperation
 				? unknownRemoteFileOutcome(connection.facts.alias, mutatingFileOperation, error)
 				: asRemoteCallError(error, "E_DISCONNECTED", `Remote command on ${connection.facts.alias} failed; its outcome is unknown`));
-		});
+		};
+		channel.once("error", fail);
+		connection.client.once("close", disconnected);
 		channel.once("close", () => {
+			connection.client.removeListener("close", disconnected);
 			if (settled) return;
 			forwardStderr(marker.finish());
 			settled = true;
@@ -102,5 +107,6 @@ export async function executeRemote(
 				reject(unknownRemoteFileOutcome(connection.facts.alias, mutatingFileOperation, new Error("Remote helper terminated without a numeric exit code")));
 			} else resolve({ exitCode, missingExitStatus: false });
 		});
+		if (!connection.isOpen) disconnected();
 	});
 }

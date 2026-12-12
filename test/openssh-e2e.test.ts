@@ -304,7 +304,7 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 		}
 	});
 
-	await t.test("SSH loss on either side of atomic rename reports an unknown write outcome", async () => {
+	await t.test("SSH loss on either side of atomic rename reports an unknown write outcome", { timeout: 30000 }, async () => {
 		for (const mode of ["before", "after"] as const) {
 			const port = await freePort();
 			processes.push(await startSshd(root, `disconnect-${mode}`, port, targetHostKey, authorizedKeys));
