@@ -63,3 +63,8 @@ test("normalizeLocalSshPath converts MSYS, Cygwin, and Windows OpenSSH paths", (
 	);
 	assert.equal(normalizeLocalSshPath("/home/alice/.ssh/known_hosts", "linux"), "/home/alice/.ssh/known_hosts");
 });
+
+test("compression follows OpenSSH per alias and defaults off", () => {
+	assert.equal(parseSshG("a", sample).compression, undefined);
+	assert.equal(parseSshG("a", sample + "compression yes\n").compression, true);
+});

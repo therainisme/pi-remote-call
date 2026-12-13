@@ -124,3 +124,24 @@ test("SFTP rejects invalid UTF-8 and oversized inputs before writing", async () 
 		}), { code });
 	}
 });
+
+test("registered SFTP tools preserve unaffected anchors and reject wrong sessions", async () => {
+	let file = "one\ntwo\nthree\n";
+	const tools = toolsFor({ facts: { fileMode: "sftp", home: "/home/me" }, editOperations: () => ({
+		readFile: async () => Buffer.from(file),
+		writeFile: async (_path: string, text: string) => { file = text; },
+	}) });
+	const call = (name: string, args: object, session = "s") => tools.get(name).execute("call", { host: "alpha", ...args }, undefined, undefined,
+		{ sessionManager: { getSessionId: () => session } });
+	const read = await call("remote_read", { path: "test", anchors: true });
+	const [a,b,c] = read.structuredContent.split("\n").map((s: string) => s.slice(0,5));
+	const insert = { anchor: a, direction: "before", text: "zero" };
+	await assert.rejects(call("remote_insert", insert, "other"), /STALE/);
+	await call("remote_insert", insert);
+	await call("remote_replace", { remove_from: b, remove_to: b, text: "2" });
+	await call("remote_replace_match", { replace_from: c, replace_to: c, match: "three", replacement: "3" });
+	assert.equal(file, "zero\none\n2\n3\n");
+	file = "external\n";
+	await assert.rejects(call("remote_insert", insert), /│external/);
+	assert.equal(file, "external\n");
+});

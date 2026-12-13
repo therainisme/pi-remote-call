@@ -1,3 +1,4 @@
+import { markDispatched } from "./deadline.ts";
 import type { SshConnection } from "./transport.ts";
 import { randomBytes } from "node:crypto";
 import { asRemoteCallError, RemoteCallError, unknownRemoteFileOutcome } from "./errors.ts";
@@ -5,9 +6,13 @@ import { ExitMarkerFilter } from "./exit-marker.ts";
 import { remoteCommandScript, shellQuote } from "./remote-path.ts";
 import type { Client, ClientChannel } from "ssh2";
 
-export function watchdogScript(command: string, cwd: string, completionMarker?: string): string {
-	return `set -m
-${remoteCommandScript(`bash -c ${shellQuote(command)} </dev/null &`, cwd)}
+export function watchdogScript(command: string, cwd: string, completionMarker?: string, input = false): string {
+	// Reserve the first stdin line for the helper. The remaining open channel
+	// belongs to the cancellation watchdog. Keep job-control noise off stderr.
+	const redirect = input ? '<<<"$payload"' : "</dev/null";
+	return `${remoteCommandScript("", cwd)}${input ? "IFS= read -r payload || exit 125\n" : ""}exec 3>&2 2>/dev/null
+set -m
+bash -c ${shellQuote(command)} ${redirect} 2>&3 3>&- &
 command_pid=$!
 (
   while IFS= read -r _; do :; done
@@ -21,6 +26,7 @@ wait "$command_pid"
 status=$?
 disown %2 2>/dev/null
 kill "$watchdog_pid" 2>/dev/null
+exec 2>&3 3>&-
 ${completionMarker ? `printf '\\n%s:%s\\n' ${shellQuote(completionMarker)} "$status" >&2\n` : ""}exit "$status"
 `;
 }
@@ -33,12 +39,14 @@ export async function executeRemote(
 	connection: SshConnection,
 	command: string,
 	cwd: string,
-	options: { onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; allowMissingExitStatus?: boolean; fileOperation?: "read" | "write" | "edit" },
+	options: { input?: string; onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; allowMissingExitStatus?: boolean; fileOperation?: "read" | "write" | "edit" },
 ): Promise<{ exitCode: number | null; missingExitStatus: boolean }> {
 	if (!connection.isOpen) throw new RemoteCallError("E_CLOSED", `SSH connection is closed for ${connection.facts.alias}`);
 	if (options.signal?.aborted) throw new Error("Operation aborted");
 	const completionMarker = `pi-remote-call-exit-${randomBytes(12).toString("hex")}`;
-	const channel = await openChannel(connection.client, `bash -c ${shellQuote(watchdogScript(command, cwd, completionMarker))}`);
+	const mutation = options.fileOperation === "write" || options.fileOperation === "edit";
+	if (mutation && options.input === undefined) markDispatched(options.signal);
+	const channel = await openChannel(connection.client, `bash -c ${shellQuote(watchdogScript(command, cwd, completionMarker, options.input !== undefined))}`);
 	const marker = new ExitMarkerFilter(completionMarker);
 	const mutatingFileOperation = options.fileOperation === "write" || options.fileOperation === "edit" ? options.fileOperation : undefined;
 	const forwardStderr = (data: Buffer) => {
@@ -108,5 +116,9 @@ export async function executeRemote(
 			} else resolve({ exitCode, missingExitStatus: false });
 		});
 		if (!connection.isOpen) disconnected();
+		else if (options.input !== undefined && !options.signal?.aborted) {
+			if (mutation) markDispatched(options.signal);
+			channel.write(options.input + "\n");
+		}
 	});
 }

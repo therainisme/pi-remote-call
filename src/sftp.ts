@@ -1,3 +1,4 @@
+import { markDispatched } from "./deadline.ts";
 import { RemoteCallError } from "./errors.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { posix } from "node:path";
@@ -176,7 +177,7 @@ export async function withMutationLock<T>(sftp: SFTPWrapper, path: string, run: 
 	}
 }
 
-export async function sftpWriteFileAtomic(sftp: SFTPWrapper, path: string, content: string, durable = false, expected?: Snapshot, signal?: AbortSignal): Promise<void> {
+export async function sftpWriteFileAtomic(sftp: SFTPWrapper, path: string, content: string, durable = false, expected?: Snapshot, signal?: AbortSignal, onRename?: () => void): Promise<void> {
 	const original = expected ?? await sftpSnapshot(sftp, path, signal);
 	const temporary = posix.join(posix.dirname(path),
 		`.pi-remote-call-${process.pid}-${randomBytes(12).toString("hex")}.tmp`);
@@ -190,6 +191,8 @@ export async function sftpWriteFileAtomic(sftp: SFTPWrapper, path: string, conte
 			throw new RemoteCallError("E_REMOTE_FILE_CHANGED", "Target changed; no changes written: " + path);
 		}
 		signal?.throwIfAborted();
+		markDispatched(signal);
+		onRename?.();
 		await sftpRename(sftp, temporary, path);
 	} catch (error) {
 		await sftpUnlink(sftp, temporary).catch(() => undefined);

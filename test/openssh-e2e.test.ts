@@ -221,6 +221,18 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 		}
 	});
 
+	await t.test("SSH compression, streamed requests and file fallback preserve bytes", async () => {
+		const connection = await SshConnection.connectResolved(targetConfig({ compression: true }));
+		try {
+			connection.facts.home = root;
+			const path = join(root, "stdin-remote.txt");
+			for (const n of [10, 40000]) {
+				const content = "quote \" $() 界\n".repeat(n);
+				await connection.runPythonFileOperation({ operation: "write", path, content });
+				assert.equal(await readFile(path, "utf8"), content);
+			}
+		} finally { connection.close(); }
+	});
 	await t.test("SFTP rejects symlinks and stale edits, and coordinates locks with Python", async () => {
 		const connection = await SshConnection.connectResolved(targetConfig());
 		try {

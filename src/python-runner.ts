@@ -12,6 +12,7 @@ import { sftpUnlink, sftpWriteNewFile } from "./sftp.ts";
 
 export class PythonRunner {
 	private readonly cache: HelperCache;
+	private cleaned = false;
 
 	constructor(private readonly connection: SshConnection) {
 		this.cache = new HelperCache(connection);
@@ -24,20 +25,27 @@ export class PythonRunner {
 		if (signal?.aborted) throw new Error("Operation aborted");
 		const helperPath = await this.cache.prepare();
 		if (signal?.aborted) throw new Error("Operation aborted");
-		const requestPath = posix.join("/tmp", `pi-remote-call-${process.pid}-${randomBytes(12).toString("hex")}.json`);
+		const cleanCache = helperPath && !this.cleaned;
+		const payload = JSON.stringify(cleanCache ? { ...request, cleanCache: true } : request);
+		if (cleanCache) this.cleaned = true;
+		const stream = Buffer.byteLength(payload) <= 32768;
+		const requestPath = stream ? "-" : posix.join("/tmp", `pi-remote-call-${process.pid}-${randomBytes(12).toString("hex")}.json`);
 		let requestCreated = false;
 		let remoteCleanup = false;
 		try {
-			await sftpWriteNewFile(this.connection.sftp, requestPath, JSON.stringify(request));
-			requestCreated = true;
+			if (!stream) {
+				await sftpWriteNewFile(this.connection.sftp, requestPath, payload);
+				requestCreated = true;
+			}
 			if (signal?.aborted) throw new Error("Operation aborted");
 			const stdoutChunks: Buffer[] = [];
 			const stderrChunks: Buffer[] = [];
 			const helperCommand = helperPath
 				? `${shellQuote(python.path)} ${shellQuote(helperPath)} ${shellQuote(requestPath)}`
 				: `${shellQuote(python.path)} -c ${shellQuote(PYTHON_HELPER_SOURCE)} ${shellQuote(requestPath)}`;
-			const command = `${helperCommand}; helper_status=$?; rm -f -- ${shellQuote(requestPath)}; exit "$helper_status"`;
+			const command = stream ? helperCommand : `${helperCommand}; helper_status=$?; rm -f -- ${shellQuote(requestPath)}; exit "$helper_status"`;
 			const { exitCode, missingExitStatus } = await this.connection.exec(command, this.connection.facts.home, {
+				input: stream ? payload : undefined,
 				onData: (data) => stdoutChunks.push(Buffer.from(data)),
 				onStderr: (data) => stderrChunks.push(Buffer.from(data)),
 				signal,

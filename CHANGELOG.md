@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 - Unreleased
+
+- Add opt-in Hashline reads and remote_replace, remote_replace_match and remote_insert. Keep remote_edit compatible. Vendor selected MIT components from pi-hashline-edit-pro 7.2.0.
+- Add reverse tails, bounded long-line scans, batched text reads, per-hop SSH compression and small Python requests over stdin.
+- Recover orphaned Python advisory locks, defer uncertain-outcome marking until dispatch, isolate Bash job-control diagnostics and prune verified older helper cache entries.
+- Gate tag releases on the full CI matrix, use npm Trusted Publishing and verify published bytes and installation before generating GitHub releases. Maintainers must configure npm OIDC before tagging.
 ## 0.5.1 - 2026-12-13
 
 - Publish to npm only on new stable version tags matching the package and lockfile. Run checks and a packaged Pi smoke test first.

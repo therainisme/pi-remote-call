@@ -50,10 +50,10 @@ async function runCommand(args: string, ctx: ExtensionCommandContext, manager: H
 
 export default function piRemoteCall(pi: ExtensionAPI): void {
 	const manager = new HostManager(loadConfig());
-	registerRemoteTools(pi, manager);
+	const clearAnchors = registerRemoteTools(pi, manager);
 	pi.registerCommand("remote-call", {
 		description: "List, check, or disconnect remote-call SSH hosts",
 		handler: (args, ctx) => runCommand(args, ctx, manager),
 	});
-	pi.on("session_shutdown", () => manager.closeAll());
+	pi.on("session_shutdown", () => { clearAnchors(); manager.closeAll(); });
 }

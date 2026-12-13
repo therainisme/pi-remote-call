@@ -15,6 +15,10 @@ export interface PythonFileRequest {
 	offset?: number;
 	limit?: number;
 	fast?: boolean;
+	anchors?: boolean;
+	patch?: import("./anchors.ts").Patch;
+	tail?: number;
+	batch?: string[];
 	content?: string;
 	edits?: ExactEdit[];
 }
@@ -61,7 +65,7 @@ export function supportsPythonReadRange(offset?: number, limit?: number): boolea
 		&& (limit === undefined || (Number.isInteger(limit) && limit >= 0));
 }
 
-function readResult(value: unknown): PythonReadResult {
+export function readResult(value: unknown): PythonReadResult {
 	const result = record(value, "read");
 	return {
 		partial: result.partial === true,
@@ -137,11 +141,17 @@ export async function pythonReadFile(
 	limit: number | undefined,
 	signal?: AbortSignal,
 	fast = false,
+	tail?: number,
 ) {
 	throwIfAborted(signal);
-	const response = await executor.runPythonFileOperation({ operation: "read", path, offset, limit, ...(fast ? { fast } : {}) }, signal);
+	const response = await executor.runPythonFileOperation({ operation: "read", path, offset, limit, ...(fast ? { fast } : {}), ...(tail ? { tail } : {}) }, signal);
 	throwIfAborted(signal);
-	return formatPythonRead(path, offset, limit, readResult(response));
+	const result = formatPythonRead(path, offset, limit, readResult(response));
+	if (tail && result.details?.truncation?.truncated) {
+		const text = "[Tail exceeds output budget. Request fewer lines with tail, or use remote_bash tail -c.]";
+		return { ...result, content: [{ type: "text" as const, text }], structuredContent: text };
+	}
+	return result;
 }
 
 export async function pythonWriteFile(

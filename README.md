@@ -1,6 +1,6 @@
 # pi-remote-call
 
-A local Pi extension that exposes five typed tools for operating SSH-accessible Linux hosts. It uses local SSH exec channels and SFTP. **Nothing is installed on the remote machines**: no remote Pi, Node.js, npm package, MCP server, agent, or daemon.
+A local Pi extension that exposes nine typed tools for operating SSH-accessible Linux hosts. It uses local SSH exec channels and SFTP. **Nothing is installed on the remote machines**: no remote Pi, Node.js, npm package, MCP server, agent, or daemon.
 
 The extension adds `remote_*` tools. It never replaces Pi's local `bash`, `read`, `write`, or `edit` tools.
 
@@ -25,13 +25,13 @@ Remote machine:
 ### npm
 
 ```sh
-pi install npm:pi-remote-call@0.5.1
+pi install npm:pi-remote-call@0.6.0
 ```
 
 ### GitHub
 
 ```sh
-pi install git:github.com/therainisme/pi-remote-call@v0.5.1
+pi install git:github.com/therainisme/pi-remote-call@v0.6.0
 ```
 
 ### Local directory
@@ -55,6 +55,8 @@ Set `PI_REMOTE_CALL_CONFIG` to use a different local config path.
 
 Restart Pi after changing the allowlist. Connections are opened lazily and are not opened by `remote_hosts({action:"list"})`.
 
+To prefer delayed SSH compression on a slow link, set OpenSSH's `Compression yes` for that alias. Each hop negotiates independently and can fall back to no compression. Leave it off for already compressed data.
+
 ## File execution modes
 
 Each new connection probes for Python 3 and reports `fileMode` in host status and diagnostics:
@@ -62,7 +64,7 @@ Each new connection probes for Python 3 and reports `fileMode` in host status an
 - `python`: a bundled, standard-library-only helper runs once per text operation. Reads return only the requested range plus pagination metadata; edits return diff details without transferring the whole file to the local machine. Writes and edits use temporary files, metadata checks, and atomic replacement.
 - `sftp`: Pi's native read streams through SFTP, while edits are computed locally and written back through SFTP.
 
-Python is never installed by this extension. The helper runs without a daemon, remote Pi, Node.js, or MCP server. Its source is cached at `~/.pi/agent/cache/pi-remote-call/helper-v1-<sha256>.py`; the directory is mode `0700` and the helper is `0600`. Each connection verifies the regular file, size, and SHA-256 before its first cached operation, and concurrent callers share that initialization. Cache installation uses a temporary file, `fsync`, and atomic rename. Old versions are not deleted automatically.
+Python is never installed by this extension. The helper runs without a daemon, remote Pi, Node.js, or MCP server. Its source is cached at `~/.pi/agent/cache/pi-remote-call/helper-v1-<sha256>.py`; the directory is mode `0700` and the helper is `0600`. Each connection verifies the regular file, size, and SHA-256 before its first cached operation, and concurrent callers share that initialization. Cache installation uses a temporary file, `fsync`, and atomic rename. On first cached use per connection the helper checks up to 128 entries. It removes only user-owned, single-link regular helper files older than 30 days whose SHA-256 matches their filename, never the executing version. Small requests (up to 32 KiB JSON) use framed stdin instead of an SFTP request file. Larger requests retain private staging.
 
 If the cache cannot be prepared, the helper source is sent inline instead. Fallback is selected before an operation starts: a Python operation that fails is never replayed through SFTP. Host status reports `helperCache` as `installed`, `hit`, or `inline` after initialization. Inline fallback also exposes a sanitized `helperCacheError` with the failed stage and reason.
 
@@ -112,6 +114,29 @@ File tools accept an optional integer `timeout` (1–86400 seconds, default 120)
 
 By default, text pagination and head truncation match Pi's native read behavior. In Python mode, the remote helper scans the file and returns only the selected range and pagination metadata. In SFTP mode, native read streams the file to the local machine as in 0.1.1. Supported images are always read over SFTP and returned as native Pi image content.
 
+### Fast log tails and batched reads (Python text only)
+
+- `remote_read({host, path, tail: 100})` scans backwards in 64 KiB blocks. Use 1–2000 lines, without offset, limit, fast or anchors. Long lines are scanned in bounded chunks. For tails exceeding the output budget, request fewer lines.
+- `remote_read_many({host, paths: ["a.ts", "b.ts"], limit: 100})` uses one helper request for up to eight files. Limit is per file; missing paths report their own errors. Use plain remote_read on SFTP-only hosts.
+
+### Hashline edits
+
+Read with `anchors: true` to get five-letter references. Ordinary reads and exact-text `remote_edit` are unchanged. Example (substitute the actual anchors returned):
+
+~~~json
+{"host":"server-a","path":"config.ts","anchors":true,"offset":1,"limit":40}
+~~~
+
+| Tool | Example arguments |
+| --- | --- |
+| remote_replace | `{"host":"server-a","remove_from":"abcde","remove_to":"abcde","text":"const enabled = true;"}` |
+| remote_insert | `{"host":"server-a","anchor":"abcde","direction":"after","text":"// new line"}` |
+| remote_replace_match | `{"host":"server-a","replace_from":"abcde","replace_to":"abcde","match":"true","replacement":"false"}` |
+
+References belong to one session, host, absolute path and file revision. All lines of a range must have been served. Empty replacement text deletes the range. Embedded identifier matches require `allowEmbeddedMatch: true`. Re-read changed lines; other served rows can survive a confirmed anchored edit. External changes invalidate the entire revision; no fuzzy matching or automatic write retry. A stale edit may include a fresh page.
+
+Anchored reads support UTF-8 text up to 8 MiB, 2000 complete rows or 32 KiB per page. Use plain reads for oversized lines. Python computes the full revision remotely and sends just the page; SFTP downloads the file. Anchors live in memory (16,000 rows / 8 MiB of row text) and expire on eviction or shutdown. They do not share state with the local Hashline extension. See src/vendor for the MIT-licensed source attribution.
+
 ### `remote_write`
 
 ```json
@@ -158,7 +183,7 @@ Connections close after five idle minutes or during Pi session shutdown. Active 
 - Bash commands use a random stderr completion marker to recover the real exit code if SSH omits `exit-status`. If both are absent, the outcome remains unknown. A Python helper success is accepted without either status only when its complete JSON envelope contains `result`; writes are never replayed.
 - Once a write or edit has started, cancellation, timeout, transport loss, or an untrustworthy helper response returns `E_REMOTE_FILE_UNKNOWN` with `outcome: "unknown"`. Inspect the target before retrying. Pre-start cancellation and explicit helper validation errors keep their original meanings; a confirmed successful write remains successful if cancellation arrives afterward.
 - Python is probed when a connection opens. There is no mid-operation fallback: once a helper starts, its failure is returned and the operation is not replayed through SFTP.
-- Overlapping writes/edits to the same target fail with `E_REMOTE_FILE_CHANGED` rather than queuing. Both modes use a temporary `.pi-remote-call-<sha256 of basename>.lock` next to the file. A hard disconnect or process termination can leave a lock behind. Inspect the file and confirm no writer is active before manually removing a stale lock. Locks do not protect against unrelated external writers or later complete rewrites.
+- Overlapping writes/edits to the same target fail with `E_REMOTE_FILE_CHANGED` rather than queuing. Both modes use a temporary `.pi-remote-call-<sha256 of basename>.lock` next to the file. On POSIX, a Python writer can reclaim a marked orphan only after acquiring its kernel lock. SFTP, legacy and unrecognized locks are never automatically stolen. Inspect the file and confirm no writer is active before manually removing a stale lock. Locks do not protect against unrelated external writers or later complete rewrites.
 
 ## Limitations
 
@@ -171,15 +196,22 @@ Connections close after five idle minutes or during Pi session shutdown. Active 
 - Python edit loads file content into remote memory. Default read retains only the requested lines but scans to EOF for exact `totalFileLines`, matching Pi's native read behavior. Atomic rename reduces partial-file writes but cannot eliminate the small check/rename race or make a disconnected operation's outcome certain.
 - Python mode refuses hard-linked files, special mode bits, and metadata it cannot preserve. SFTP cannot reliably preserve owner, group, hard links or extended attributes; use Python mode for those files.
 
+## Releasing
+
+Before the first release with OIDC, in npm package settings add a GitHub Actions trusted publisher: owner **therainisme**, repository **pi-remote-call**, workflow **publish.yml**, no environment. There is no token fallback. Revoke the old npm token and remove the unused Actions secret after migration.
+
+Only a new stable version tag on main history starts publication. The reusable CI matrix must pass for that exact commit. npm publication is followed by registry version, latest tag, SHA-512, clean installation and Pi loader checks, then a GitHub release with generated notes. Reruns skip publishing an existing version and still require identical integrity.
+
 ## Development
 
 ```sh
 npm ci
 npm run check
 npm run smoke
+npm run bench  # Python 3; latency, Python allocations and JSON sizes, not SSH latency
 ```
 
-`npm run smoke` packs and installs the tarball in a temporary project and loads all five tools through the real Pi loader. CI tests Pi 1.7.0 and latest, Node 22/24 and Python 3.8/3.12. Dependabot proposes weekly npm and Actions upgrades for review after CI.
+`npm run smoke` packs and installs the tarball in a temporary project and loads all nine tools through the real Pi loader. CI tests Pi 1.7.0 and latest, Node 22/24 and Python 3.8/3.12. Dependabot proposes weekly npm and Actions upgrades for review after CI.
 
 `npm run check` typechecks, builds, and runs unit/integration tests. It does not open SSH connections unless `PI_REMOTE_CALL_E2E=1` is explicitly set on Linux.
 
@@ -189,7 +221,7 @@ Package layout:
 
 ```text
 src/index.ts          extension entry and /remote-call command
-src/tools.ts          five typed tool registrations
+src/tools.ts          nine typed tool registrations
 src/host-manager.ts   per-alias lazy connection reuse
 src/transport.ts      SSH connection, authentication and host-key verification
 src/command.ts        Bash channels and watchdog

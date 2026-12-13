@@ -19,6 +19,7 @@ export interface EffectiveSshConfig {
 	proxyCommand?: string;
 	hostKeyAlias?: string;
 	hostKeyAlgorithms?: string[];
+	compression?: boolean;
 	revokedHostKeys?: string;
 }
 
@@ -124,6 +125,7 @@ export function parseSshG(alias: string, output: string): EffectiveSshConfig {
 		user: one("user") ?? process.env.USERNAME ?? process.env.USER ?? "root",
 		identityFiles: [...new Set(identityFiles)],
 		identityAgent,
+		...(one("compression") === "yes" ? { compression: true } : {}),
 		identitiesOnly: one("identitiesonly") === "yes",
 		knownHostsFiles: [...new Set(knownHostsFiles)],
 		proxyJump: proxyJump && proxyJump !== "none" ? proxyJump : undefined,
