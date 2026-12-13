@@ -48,7 +48,7 @@
     "prepublishOnly": "npm run check && npm run smoke"
   },
   "dependencies": {
-    "diff": "8.0.4",
+    "diff": "9.0.0",
     "ssh2": "1.17.0",
     "xxhash-wasm": "1.1.0"
   },
