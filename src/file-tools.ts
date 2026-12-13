@@ -168,6 +168,7 @@ export async function editRemoteFile(
 	operations: EditOperations,
 	signal?: AbortSignal,
 	alias?: string,
+	feedback?: (old: Buffer, updated: Buffer, line: number) => void,
 ) {
 	if (edits.length === 0) throw new Error("Edit tool input is invalid. edits must contain at least one replacement.");
 	const path = resolveRemotePath(home, inputPath, cwd);
@@ -197,6 +198,7 @@ export async function editRemoteFile(
 		if (signal?.aborted) throw unknownRemoteFileOutcome(alias, "edit", error);
 		throw error;
 	}
+	feedback?.(bytes, Buffer.from(finalContent), details.firstChangedLine ?? 1);
 	return {
 		content: [{ type: "text" as const, text: `Successfully replaced ${edits.length} block(s) in ${inputPath}.` }],
 		details,

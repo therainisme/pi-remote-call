@@ -15,7 +15,9 @@ export type RemoteCallErrorCode =
 	| "E_REMOTE_SIZE"
 	| "E_TIMEOUT"
 	| "E_REMOTE_METADATA"
-	| "E_CLOSED";
+	| "E_CLOSED"
+	| "E_UNSUPPORTED_MODE"
+	| "E_OPERATION";
 
 export class RemoteCallError extends Error {
 	readonly code: RemoteCallErrorCode;
@@ -51,4 +53,16 @@ export function asRemoteCallError(error: unknown, fallbackCode: RemoteCallErrorC
 	if (error instanceof RemoteCallError) return error;
 	const message = error instanceof Error ? error.message : String(error);
 	return new RemoteCallError(fallbackCode, `${prefix}: ${message}`, undefined, { cause: error });
+}
+
+export function guideFailure(value: unknown): unknown {
+	if (!(value instanceof Error) || value.name === "AbortError") return value;
+	const mode = /require[s]? Python|requires text/i.test(value.message);
+	const err = value instanceof RemoteCallError ? value : new RemoteCallError(mode ? "E_UNSUPPORTED_MODE" : "E_OPERATION", value.message, undefined, {cause:value});
+	const hint = err.hint ?? (err.code === "E_REMOTE_FILE_CHANGED" ? "Re-read with anchors:true before editing." :
+		mode ? "Use plain remote_read without optional modes." :
+		/unknown|timeout|timed out|deadline|disconnect/i.test(err.message) ? "Inspect the remote result before retrying." :
+		/edits\[/.test(err.message) ? "Read the matching lines and choose a unique range." :
+		/^E_(HOST|AUTH|CONNECT|SSH)/.test(err.code) ? "Run remote_hosts diagnose for this alias." : "Check the operation arguments and remote state.");
+	return new RemoteCallError(err.code,"[" + err.code + "] " + err.message + "\nNext: " + hint, hint, {cause:err});
 }

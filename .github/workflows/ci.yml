@@ -51,6 +51,17 @@ jobs:
         env:
           PI_REMOTE_CALL_E2E: ${{ runner.os != 'Windows' && '1' || '0' }}
           PI_REMOTE_CALL_SSHD: /usr/sbin/sshd
+      - name: Report loopback and simulated 50 ms SSH latency
+        if: matrix.os == 'ubuntu-latest'
+        continue-on-error: true
+        env:
+          PI_BENCH_QUICK: '1'
+        run: |
+          set -eo pipefail
+          echo '### SSH benchmarks (3 samples, informational)' >> "$GITHUB_STEP_SUMMARY"
+          for rtt in 0 50; do
+            PI_BENCH_RTT="$rtt" node scripts/bench-ssh.mjs | grep 'p50_ms' | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - run: npm run smoke
         env:
           PI_SMOKE_VERSION: ${{ matrix.pi }}

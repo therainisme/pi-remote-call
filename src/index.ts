@@ -2,6 +2,8 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import { loadConfig } from "./config.ts";
 import { RemoteCallError } from "./errors.ts";
 import { HostManager } from "./host-manager.ts";
+import { SessionState } from "./session.ts";
+import { transferCommand } from "./transfer.ts";
 import { registerRemoteTools } from "./tools.ts";
 
 function errorMessage(error: unknown): string {
@@ -49,24 +51,31 @@ async function runCommand(args: string, ctx: ExtensionCommandContext, manager: H
 }
 
 export default function piRemoteCall(pi: ExtensionAPI): void {
-	let manager = new HostManager(loadConfig());
-	let clearAnchors = registerRemoteTools(pi, manager);
+	const manager = new HostManager(loadConfig());
+	const state = new SessionState();
+	registerRemoteTools(pi,manager,state);
 	pi.registerCommand("remote-call", {
-		description: "List, check, disconnect or reload remote-call SSH hosts",
+		description: "SSH list, status, disconnect, reload, undo, push or pull",
 		handler: async (args, ctx) => {
-			if (args.trim() !== "reload") return runCommand(args, ctx, manager);
 			try {
-				const next = new HostManager(loadConfig());
-				const clearNext = registerRemoteTools(pi, next);
-				manager.retire();
-				clearAnchors();
-				manager = next;
-				clearAnchors = clearNext;
+				const [action,host] = args.trim().split(/\s+/);
+				if (action === "push" || action === "pull") return await transferCommand(args,ctx,manager);
+				if (action === "undo") {
+					if (!ctx.hasUI || !host) throw new Error("Interactive usage: /remote-call undo <host>");
+					const entry = state.last(host,ctx.sessionManager.getSessionId());
+					if (!await ctx.ui.confirm("Undo last edit?",JSON.stringify([host,entry.path]))) return;
+					await state.undo(manager,host,entry);
+					ctx.ui.notify("Undone: " + entry.path,"info");
+					return;
+				}
+				if (action !== "reload") return runCommand(args,ctx,manager);
+				const changed = await manager.reload(loadConfig(),host => state.forget(host));
+				if (changed) registerRemoteTools(pi,manager,state);
 				ctx.ui.notify("Reloaded: " + manager.config.hosts.join(", "), "info");
 			} catch (error) {
 				ctx.ui.notify(errorMessage(error), "error");
 			}
 		},
 	});
-	pi.on("session_shutdown", () => { clearAnchors(); manager.retire(); });
+	pi.on("session_shutdown", () => { state.clear(); manager.retire(); });
 }

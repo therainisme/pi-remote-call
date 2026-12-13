@@ -45,7 +45,7 @@ def apply_exact_edits(content, edits, path):
         if second >= 0:
             raise HelperError(
                 "E_EDIT",
-                "edits[%d].oldText is not unique in %s; found at least two matches." % (edit_index, path),
+                "edits[%d].oldText is not unique in %s; found at least two matches (first lines %d and %d)." % (edit_index, path, content.count("\n", 0, match_index)+1, content.count("\n", 0, second)+1),
             )
         replacements.append(
             {
@@ -173,9 +173,10 @@ def utf8_prefix(text, byte_limit):
     return text.encode("utf-8")[:byte_limit].decode("utf-8", "replace")
 
 
-def anchor_page(request):
-    with open(request["path"], "rb") as source:
-        data = source.read(MAX_EDIT_BYTES + 1)
+def anchor_page(request, data=None, digest=None):
+    if data is None:
+        with open(request["path"], "rb") as source:
+            data = source.read(MAX_EDIT_BYTES + 1)
     if len(data) > MAX_EDIT_BYTES:
         raise HelperError("E_REMOTE_SIZE", "Edit input exceeds 8 MiB")
     if b"\0" in data:
@@ -186,6 +187,41 @@ def anchor_page(request):
         raise HelperError("E_REMOTE_ENCODING", "Expected UTF-8 text")
     start = 3 if data.startswith(b"\xef\xbb\xbf") else 0
     offset = request.get("offset", 1)
+    digest = digest or hashlib.sha256(data).hexdigest()
+    if "match" in request:
+        needle = request["match"].encode("utf8")
+        pages, remaining, last = [], 32768, 0
+        context = request.get("context", 2)
+        limit = min(request.get("limit", 20), 100)
+        cursor, number = start, 1
+        while cursor < len(data):
+            lf = data.find(b"\n", cursor)
+            end = len(data) if lf < 0 else lf + 1
+            if number >= offset and number > last and data.find(needle, cursor, end) >= 0:
+                if len(pages) >= limit:
+                    return {"pages": pages, "next": number}
+                begin = max(last + 1, number - context, 1)
+                left, right = cursor, end
+                for _ in range(number - begin):
+                    left = max(start, data.rfind(b"\n", start, left - 1) + 1)
+                for _ in range(context):
+                    if right >= len(data):
+                        break
+                    nxt = data.find(b"\n", right)
+                    right = len(data) if nxt < 0 else nxt + 1
+                if right - left > remaining:
+                    if pages:
+                        return {"pages": pages, "next": number}
+                    if end - cursor > remaining:
+                        raise HelperError("E_REMOTE_SIZE", "Matching line exceeds 32 KiB")
+                    left, right, begin = cursor, end, number
+                raw = data[left:right]
+                pages.append({"offset": begin, "start": left, "hash": digest, "raw": raw.decode("utf8"),
+                              "previousEnding": "" if begin == 1 else ("\r\n" if data[left-2:left] == b"\r\n" else "\n"), "more": False})
+                last = begin + raw.count(b"\n") - int(raw.endswith(b"\n"))
+                remaining -= len(raw)
+            cursor, number = end, number + 1
+        return {"pages": pages}
     for _ in range(offset - 1):
         start = data.find(b"\n", start) + 1
         if start == 0 or start >= len(data):
@@ -202,7 +238,7 @@ def anchor_page(request):
     if end == start and start < len(data):
         raise HelperError("E_REMOTE_SIZE", "Line exceeds 32 KiB anchor limit")
     previous = "" if offset == 1 else ("\r\n" if data[start-2:start] == b"\r\n" else "\n")
-    return {"hash": hashlib.sha256(data).hexdigest(), "start": start,
+    return {"hash": digest, "start": start,
             "raw": data[start:end].decode("utf8"), "previousEnding": previous, "more": end < len(data)}
 
 
@@ -247,8 +283,40 @@ def bounded_lines(source):
         yield prefix, length - int(newline), newline
 
 
+def log_page(request):
+    prior = request.get("log") or {}
+    with open(request["path"], "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise HelperError("E_REMOTE_METADATA", "Cursor requires a regular file")
+        identity = "%s:%s" % (st.st_dev, st.st_ino)
+        start = prior.get("position", 0)
+        def signature(position):
+            size = min(position, 256)
+            f.seek(position - size)
+            return hashlib.sha256(f.read(size)).hexdigest()
+        reset = bool(prior and (prior["id"] != identity or start > st.st_size or signature(start) != prior["signature"]))
+        if not prior:
+            seek_tail(f, request.get("tail", 100))
+            start = f.tell()
+        elif reset:
+            start = 0
+        f.seek(start)
+        raw = f.read(MAX_BYTES)
+        import codecs
+        try:
+            content, used = codecs.utf_8_decode(raw, "strict", False)
+        except UnicodeDecodeError:
+            raise HelperError("E_REMOTE_ENCODING", "Expected UTF-8 log")
+        pos = start + used
+        return {"content": content, "reset": reset, "more": pos < st.st_size,
+                "cursor": {"id": identity, "position": pos, "signature": signature(pos)}}
+
+
 def read_operation(request):
-    if request.get("anchors"):
+    if "log" in request:
+        return log_page(request)
+    if request.get("anchors") or request.get("match"):
         return anchor_page(request)
     path = request["path"]
     offset = request.get("offset")
@@ -408,11 +476,16 @@ def copy_xattrs(source, destination):
             )
 
 
-def atomic_write(path, data, expected_hash=None, expected_stat=None):
+def atomic_write(path, data, expected_hash=None, expected_stat=None, create_only=False):
     parent = os.path.dirname(path) or "."
     os.makedirs(parent, exist_ok=True)
     exists = os.path.exists(path)
+    if create_only and exists:
+        raise HelperError("E_REMOTE_FILE_CHANGED", "Target already exists: " + path)
     original_stat = os.stat(path) if exists else None
+    if exists and expected_hash is None:
+        validate_existing_file(path, original_stat)
+        expected_hash, expected_stat = hash_file(path), original_stat
     if original_stat is not None:
         validate_existing_file(path, original_stat)
 
@@ -455,8 +528,14 @@ def atomic_write(path, data, expected_hash=None, expected_stat=None):
                     "The file changed after it was read: %s. No changes were written; read it again and retry." % path,
                 )
 
-        os.replace(temporary, path)
-        temporary = None
+        if not exists and expected_hash is None:
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                raise HelperError("E_REMOTE_FILE_CHANGED", "Target appeared during write: " + path)
+        else:
+            os.replace(temporary, path)
+            temporary = None
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -524,8 +603,8 @@ def mutation_lock(path):
 
 
 def write_operation(request):
-    path = resolve_target(request["path"])
-    atomic_write(path, request["content"].encode("utf-8"))
+    path = request["path"]
+    atomic_write(path, request["content"].encode("utf-8"), create_only=request.get("createOnly", False))
     return {"path": path}
 
 
@@ -570,8 +649,32 @@ def edit_operation(request):
     base_content, new_content, replacements = apply_exact_edits(normalize_to_lf(original), request["edits"], display_path)
     details = generate_edit_details(display_path, base_content, new_content)
     final_content = bom + (new_content if original == base_content else apply_replacements_to_original(original, replacements))
-    atomic_write(path, final_content.encode("utf-8"), original_hash, original_stat)
-    return {"details": details}
+    updated = final_content.encode("utf-8")
+    result = {"details": details}
+    if request.get("feedback") and len(updated) <= MAX_EDIT_BYTES and b"\0" not in raw + updated:
+        digest = hashlib.sha256(updated).hexdigest()
+        prefix = 0
+        while prefix + 4096 <= min(len(raw), len(updated)) and raw[prefix:prefix+4096] == updated[prefix:prefix+4096]:
+            prefix += 4096
+        while prefix and prefix < len(raw) and raw[prefix] & 192 == 128:
+            prefix -= 1
+        result["hash"] = digest
+        suffix = 0
+        while suffix + 4096 <= min(len(raw), len(updated)) - prefix and raw[len(raw)-suffix-4096:len(raw)-suffix] == updated[len(updated)-suffix-4096:len(updated)-suffix]:
+            suffix += 4096
+        while suffix and raw[len(raw)-suffix] & 192 == 128:
+            suffix -= 1
+        if len(raw) - prefix - suffix <= 262144:
+            result["inverse"] = {"hash": digest, "spans": [{"start": prefix, "end": len(updated)-suffix, "replacement": raw[prefix:len(raw)-suffix].decode("utf8")}]}
+        if "returnContext" in request:
+            context = request["returnContext"]
+            line = max(1, details.get("firstChangedLine", 1) - context)
+            try:
+                result["page"] = dict(anchor_page({"offset": line, "limit": 2 * context + 1}, updated, digest), offset=line)
+            except HelperError:
+                pass
+    atomic_write(path, updated, original_hash, original_stat)
+    return result
 
 
 def handle(request):
@@ -579,7 +682,9 @@ def handle(request):
     if operation == "read":
         return read_operation(request)
     if operation in ("write", "edit"):
-        path = resolve_target(request["path"])
+        if request.get("createOnly") and os.path.lexists(request["path"]):
+            raise HelperError("E_REMOTE_FILE_CHANGED", "Target already exists")
+        path = request["path"] if request.get("createOnly") else resolve_target(request["path"])
         if operation == "write":
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with mutation_lock(path):

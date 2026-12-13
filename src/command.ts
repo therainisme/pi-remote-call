@@ -6,13 +6,21 @@ import { ExitMarkerFilter } from "./exit-marker.ts";
 import { remoteCommandScript, shellQuote } from "./remote-path.ts";
 import type { Client, ClientChannel } from "ssh2";
 
-export function watchdogScript(command: string, cwd: string, completionMarker?: string, input = false): string {
-	// Reserve the first stdin line for the helper. The remaining open channel
-	// belongs to the cancellation watchdog. Keep job-control noise off stderr.
-	const redirect = input ? '<<<"$payload"' : "</dev/null";
-	return `${remoteCommandScript("", cwd)}${input ? "IFS= read -r payload || exit 125\n" : ""}exec 3>&2 2>/dev/null
+export function watchdogScript(command: string, cwd: string, completionMarker?: string, input: boolean | number = false, scriptBytes = 0): string {
+	// Read the full frame before starting the child. The remaining channel is
+	// reserved for the cancellation watchdog. A sentinel preserves final LFs.
+	const bytes = scriptBytes || (typeof input === "number" ? input : 0);
+	const frame = bytes ? [
+		'payload=$(head -c ' + bytes + ' && printf .) || exit 125',
+		'payload=${payload%.}',
+		'(LC_ALL=C; [ "${#payload}" -eq ' + bytes + ' ]) || exit 125',
+		"",
+	].join("\n") : input ? "IFS= read -r payload || exit 125\n" : "";
+	const invoke = scriptBytes ? `bash -c 'source /dev/fd/4' 4<<<"$payload" </dev/null` :
+		"bash -c " + shellQuote(command) + (input ? ' <<<"$payload"' : " </dev/null");
+	return `${remoteCommandScript("", cwd)}${frame}exec 3>&2 2>/dev/null
 set -m
-bash -c ${shellQuote(command)} ${redirect} 2>&3 3>&- &
+${invoke} 2>&3 3>&- &
 command_pid=$!
 (
   while IFS= read -r _; do :; done
@@ -39,14 +47,18 @@ export async function executeRemote(
 	connection: SshConnection,
 	command: string,
 	cwd: string,
-	options: { input?: string; onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; allowMissingExitStatus?: boolean; fileOperation?: "read" | "write" | "edit" },
+	options: { stop?: AbortSignal; input?: string; onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; allowMissingExitStatus?: boolean; fileOperation?: "read" | "write" | "edit" },
 ): Promise<{ exitCode: number | null; missingExitStatus: boolean }> {
 	if (!connection.isOpen) throw new RemoteCallError("E_CLOSED", `SSH connection is closed for ${connection.facts.alias}`);
 	if (options.signal?.aborted) throw new Error("Operation aborted");
 	const completionMarker = `pi-remote-call-exit-${randomBytes(12).toString("hex")}`;
 	const mutation = options.fileOperation === "write" || options.fileOperation === "edit";
 	if (mutation && options.input === undefined) markDispatched(options.signal);
-	const channel = await openChannel(connection.client, `bash -c ${shellQuote(watchdogScript(command, cwd, completionMarker, options.input !== undefined))}`);
+	const scriptBytes = options.input === undefined && !options.fileOperation && Buffer.byteLength(shellQuote(command)) > 24 * 1024 ? Buffer.byteLength(command) : 0;
+	const frame = scriptBytes ? command : options.input;
+	if (frame?.includes("\0")) throw new Error("NUL in request");
+	const wrapper = watchdogScript(command, cwd, completionMarker, options.input ? Buffer.byteLength(options.input) : false, scriptBytes);
+	const channel = await openChannel(connection.client, "bash -c " + shellQuote(wrapper));
 	const marker = new ExitMarkerFilter(completionMarker);
 	const mutatingFileOperation = options.fileOperation === "write" || options.fileOperation === "edit" ? options.fileOperation : undefined;
 	const forwardStderr = (data: Buffer) => {
@@ -70,6 +82,7 @@ export async function executeRemote(
 	}, options.timeout * 1000) : undefined;
 	const onAbort = () => stopRemote();
 	options.signal?.addEventListener("abort", onAbort, { once: true });
+	options.stop?.addEventListener("abort", onAbort, { once: true });
 	if (options.signal?.aborted) onAbort();
 	channel.stdout.on("data", options.onData);
 	channel.stderr.on("data", (data: Buffer) => forwardStderr(marker.push(data)));
@@ -87,6 +100,7 @@ export async function executeRemote(
 			if (timer) clearTimeout(timer);
 			if (forceTimer) clearTimeout(forceTimer);
 			options.signal?.removeEventListener("abort", onAbort);
+			options.stop?.removeEventListener("abort", onAbort);
 			reject(mutatingFileOperation
 				? unknownRemoteFileOutcome(connection.facts.alias, mutatingFileOperation, error)
 				: asRemoteCallError(error, "E_DISCONNECTED", `Remote command on ${connection.facts.alias} failed; its outcome is unknown`));
@@ -101,6 +115,7 @@ export async function executeRemote(
 			if (timer) clearTimeout(timer);
 			if (forceTimer) clearTimeout(forceTimer);
 			options.signal?.removeEventListener("abort", onAbort);
+			options.stop?.removeEventListener("abort", onAbort);
 			if (options.signal?.aborted || timedOut) {
 				const cause = new Error(options.signal?.aborted ? "Operation aborted" : `timeout:${options.timeout}`);
 				if (mutatingFileOperation) reject(unknownRemoteFileOutcome(connection.facts.alias, mutatingFileOperation, cause));
@@ -117,9 +132,9 @@ export async function executeRemote(
 			} else resolve({ exitCode, missingExitStatus: false });
 		});
 		if (!connection.isOpen) disconnected();
-		else if (options.input !== undefined && !options.signal?.aborted) {
+		else if (frame !== undefined && !options.signal?.aborted) {
 			if (mutation) markDispatched(options.signal);
-			channel.write(options.input + "\n");
+			channel.write(frame);
 		}
 	});
 }

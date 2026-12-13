@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { executeRemote, openChannel } from "./command.ts";
 import { PythonRunner } from "./python-runner.ts";
@@ -23,7 +24,9 @@ import {
 	type Snapshot,
 } from "./sftp.ts";
 
+const verified = new WeakMap<Client, string>();
 export interface RemoteHostFacts {
+	identity?: string;
 	alias: string;
 	home: string;
 	hostname: string;
@@ -114,6 +117,7 @@ async function connectWithAttempt(
 				observer?.({ hop: config.alias, stage: "hostKey", status: "started" });
 				try {
 					verifyKnownHostKey(config, knownHosts, key);
+					verified.set(client, createHash("sha256").update(key).digest("base64"));
 					observer?.({ hop: config.alias, stage: "hostKey", status: "passed" });
 					observer?.({ hop: config.alias, stage: "authentication", status: "started" });
 					return true;
@@ -297,6 +301,7 @@ async function connectClient(
 
 export class SshConnection {
 	readonly facts: RemoteHostFacts;
+	configKey = "";
 	onClose?: () => void;
 	private closed = false;
 	private readonly python = new PythonRunner(this);
@@ -337,7 +342,12 @@ export class SshConnection {
 			observer?.({ hop: config.alias, stage: "bash", status: "started" });
 			const facts = await probeHost(client, config.alias, home);
 			observer?.({ hop: config.alias, stage: "bash", status: "passed" });
-			return new SshConnection(client, sftp, facts, parents);
+			const fingerprint = verified.get(client);
+			if (!fingerprint) throw new RemoteCallError("E_HOST_KEY_UNKNOWN", "Missing verified SSH key");
+			facts.identity = JSON.stringify([config.host, config.port, facts.user, fingerprint]);
+			const connection = new SshConnection(client, sftp, facts, parents);
+			connection.configKey = JSON.stringify(config);
+			return connection;
 		} catch (error) {
 			client.end();
 			closeClients(parents);
@@ -388,10 +398,10 @@ export class SshConnection {
 		}
 	}
 
-	private async writeSftpFile(path: string, content: string, operation: "write" | "edit", signal?: AbortSignal, snapshot?: Snapshot): Promise<void> {
+	private async writeSftpFile(path: string, content: string, operation: "write" | "edit", signal?: AbortSignal, snapshot?: Snapshot, createOnly = false): Promise<void> {
 		let renaming = false;
 		try {
-			await sftpWriteFileAtomic(this.sftp, path, content, false, snapshot, signal, () => { renaming = true; });
+			await sftpWriteFileAtomic(this.sftp, path, content, false, snapshot, signal, () => { renaming = true; }, createOnly);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			if (!renaming) throw error;
@@ -415,9 +425,9 @@ export class SshConnection {
 		};
 	}
 
-	writeOperations(signal?: AbortSignal): WriteOperations {
+	writeOperations(signal?: AbortSignal, createOnly = false): WriteOperations {
 		return {
-			writeFile: (path, content) => this.writeSftpFile(path, content, "write", signal),
+			writeFile: (path, content) => this.writeSftpFile(path, content, "write", signal, undefined, createOnly),
 			mkdir: (path) => sftpMkdirP(this.sftp, path),
 		};
 	}

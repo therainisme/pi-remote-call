@@ -139,3 +139,47 @@ test("adaptive idle expires after 5 minutes plus recent reuses; explicit seconds
 		assert(!manager.list()[0].connected);
 	}
 });
+
+test("1000 leases and 100 cancelled queue entries drain before differential retirement", async t => {
+	const manager = new HostManager({...config,maxConcurrentPerHost:1});
+	let count=0;
+	t.mock.method(SshConnection,"connect", async ()=> { count++; return fake(); });
+	for (let i=0;i<1000;i++) await manager.use("alpha",undefined, async ()=>{});
+	assert.equal(count,1);
+	let release!:()=>void;
+	const hold = new Promise<void>(resolve=>{ release=resolve; });
+	const active = manager.use("alpha",undefined,async()=>hold);
+	for(let i=0;i<100;i++) {
+		const cancel=new AbortController();
+		const pending=manager.use("alpha",cancel.signal,async()=>assert.fail());
+		cancel.abort();
+		await assert.rejects(pending,{name:"AbortError"});
+	}
+	const waiting = manager.use("alpha",undefined,async()=>assert.fail());
+	const check = assert.rejects(waiting,{code:"E_CLOSED"});
+	await manager.reload({...config,hosts:["beta"]},()=>{});
+	release();
+	await Promise.all([active,check]);
+	for (let i=0;i<100;i++) await manager.reload({...config,hosts:["beta", "host-"+i]},()=>{});
+	manager.retire();
+	assert.equal((manager as any).entries.size,0);
+	assert.equal((manager as any).slots.size,0);
+});
+
+test("a cancelled idle probe does not replay or strand the other caller", async t=>{
+	let now=0, calls=0;
+	t.mock.method(Date,"now",()=>now);
+	let finish!:()=>void;
+	const probe=new Promise<void>(resolve=>{finish=resolve;});
+	t.mock.method(SshConnection,"connect",async()=>Object.assign(fake(),{checkAlive:()=>probe}));
+	const manager=new HostManager(config);
+	await manager.use("alpha",undefined,async()=>{});
+	now=31000;
+	const cancel=new AbortController();
+	const first=manager.use("alpha",cancel.signal,async()=>assert.fail());
+	const second=manager.use("alpha",undefined,async()=>{calls++;});
+	cancel.abort();
+	await assert.rejects(first,{name:"AbortError"});
+	finish(); await second; manager.retire();
+	assert.equal(calls,1);
+});

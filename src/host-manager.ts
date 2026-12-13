@@ -2,6 +2,7 @@ import { assertKnownHost, type RemoteCallConfig } from "./config.ts";
 import { asRemoteCallError, RemoteCallError } from "./errors.ts";
 import { SshConnection } from "./transport.ts";
 
+import { resolveSshConfig } from "./ssh-config.ts";
 import { Slots } from "./slots.ts";
 import { waitFor } from "./deadline.ts";
 import type { ConnectionDiagnosticObserver } from "./diagnostics.ts";
@@ -21,12 +22,49 @@ export class HostManager {
 
 	private readonly slots = new Map<string, Slots>();
 	private readonly lifetime = new AbortController();
-	constructor(readonly config: RemoteCallConfig, private readonly idleMs?: number) {}
+	private readonly epochs = new Map<string,AbortController>();
+	private reloading = false;
+
+	async reload(next: RemoteCallConfig, forget: (host:string) => void) {
+		if (this.reloading) throw new Error("Reload already in progress");
+		this.reloading = true;
+		try {
+			const changed = new Set<string>();
+			await Promise.all(this.config.hosts.map(async host => {
+				const entry = this.entries.get(host);
+				if (!next.hosts.includes(host) || entry?.pending) changed.add(host);
+				else if (entry?.connection && JSON.stringify(await resolveSshConfig(host)) !== entry.connection.configKey) changed.add(host);
+			}));
+			this.lifetime.signal.throwIfAborted();
+			for (const host of changed) {
+				this.epochs.get(host)?.abort(new RemoteCallError("E_CLOSED", "SSH alias changed"));
+				this.epochs.delete(host);
+				this.close(host);
+				this.slots.delete(host);
+				forget(host);
+			}
+			const update = JSON.stringify(this.config) !== JSON.stringify(next);
+			const idleChanged = this.config.idleTimeoutSeconds !== next.idleTimeoutSeconds;
+			this.config = next;
+			for (const [host,slots] of this.slots) {
+				slots.resize(next.maxConcurrentPerHost ?? 6);
+				const entry = this.entries.get(host);
+				if (idleChanged && entry?.idle && !entry.users && !entry.probe) {
+					clearTimeout(entry.idle);
+					this.schedule(host,entry);
+				}
+			}
+			return update;
+		} finally { this.reloading = false; }
+	}
+	constructor(public config: RemoteCallConfig, private readonly idleMs?: number) {}
 
 	private admit<T>(host: string, signal: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>) {
 		assertKnownHost(this.config, host);
 		const life = this.lifetime.signal;
-		const combined = signal ? AbortSignal.any([life, signal]) : life;
+		if (!this.epochs.has(host)) this.epochs.set(host,new AbortController());
+		const epoch = this.epochs.get(host)!.signal;
+		const combined = AbortSignal.any(signal ? [life,epoch,signal] : [life,epoch]);
 		let slots = this.slots.get(host);
 		if (!slots) {
 			slots = new Slots(this.config.maxConcurrentPerHost ?? 6);

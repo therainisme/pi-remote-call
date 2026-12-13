@@ -71,7 +71,7 @@ export function sftpReadFile(sftp: SFTPWrapper, path: string, maxBytes = Infinit
 	});
 }
 
-function sftpRename(sftp: SFTPWrapper, source: string, destination: string): Promise<void> {
+export function sftpRename(sftp: SFTPWrapper, source: string, destination: string): Promise<void> {
 	return new Promise((resolve, reject) => {
 		sftp.ext_openssh_rename(source, destination, (error) => {
 			if (!error) return resolve();
@@ -177,8 +177,9 @@ export async function withMutationLock<T>(sftp: SFTPWrapper, path: string, run: 
 	}
 }
 
-export async function sftpWriteFileAtomic(sftp: SFTPWrapper, path: string, content: string, durable = false, expected?: Snapshot, signal?: AbortSignal, onRename?: () => void): Promise<void> {
+export async function sftpWriteFileAtomic(sftp: SFTPWrapper, path: string, content: string, durable = false, expected?: Snapshot, signal?: AbortSignal, onRename?: () => void, createOnly = false): Promise<void> {
 	const original = expected ?? await sftpSnapshot(sftp, path, signal);
+	if (createOnly && original.stats) throw new RemoteCallError("E_REMOTE_FILE_CHANGED", "Target already exists");
 	const temporary = posix.join(posix.dirname(path),
 		`.pi-remote-call-${process.pid}-${randomBytes(12).toString("hex")}.tmp`);
 	signal?.throwIfAborted();
@@ -193,7 +194,10 @@ export async function sftpWriteFileAtomic(sftp: SFTPWrapper, path: string, conte
 		signal?.throwIfAborted();
 		markDispatched(signal);
 		onRename?.();
-		await sftpRename(sftp, temporary, path);
+		if (!original.stats) {
+			// SFTP v3 standard rename must fail if the destination exists.
+			await new Promise<void>((resolve, reject) => sftp.rename(temporary, path, e => e ? reject(e) : resolve()));
+		} else await sftpRename(sftp, temporary, path);
 	} catch (error) {
 		await sftpUnlink(sftp, temporary).catch(() => undefined);
 		throw error;

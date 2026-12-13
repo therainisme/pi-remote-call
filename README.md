@@ -25,13 +25,13 @@ Remote machine:
 ### npm
 
 ```sh
-pi install npm:pi-remote-call@0.7.0
+pi install npm:pi-remote-call@0.8.0
 ```
 
 ### GitHub
 
 ```sh
-pi install git:github.com/therainisme/pi-remote-call@v0.7.0
+pi install git:github.com/therainisme/pi-remote-call@v0.8.0
 ```
 
 ### Local directory
@@ -53,7 +53,7 @@ Only aliases in `hosts[]` can be used. User, hostname, port, identity files, age
 
 Set `PI_REMOTE_CALL_CONFIG` to use a different local config path.
 
-Run `/remote-call reload` after changing the config. Invalid config leaves the current pool in place. A successful reload refreshes the six host enums, closes previous connections, cancels queued calls and clears anchors. Finish running writes before reloading.
+Run `/remote-call reload` after changing the config. Invalid config leaves the current pool in place. Reload keeps unchanged established connections and anchors. Removed aliases, pending connections and changes in resolved SSH options retire the corresponding pools and queued calls. Disconnect explicitly after changing jump hosts or trust files. Finish running writes before reloading.
 
 Optional version 1 settings: `maxConcurrentPerHost` (1–64, default 6) and `idleTimeoutSeconds` (1–86400, overrides adaptive idle time). Each alias has its own FIFO queue, including live diagnostics. Timeouts include queueing and SSH setup. Connections are opened lazily and are not opened by `remote_hosts({action:"list"})`.
 
@@ -66,7 +66,7 @@ Each new connection probes for Python 3 and reports `fileMode` in host status an
 - `python`: a bundled, standard-library-only helper runs once per text operation. Reads return only the requested range plus pagination metadata; edits return diff details without transferring the whole file to the local machine. Writes and edits use temporary files, metadata checks, and atomic replacement.
 - `sftp`: Pi's native read streams through SFTP, while edits are computed locally and written back through SFTP.
 
-Python is never installed by this extension. The helper runs without a daemon, remote Pi, Node.js, or MCP server. Its source is cached at `~/.pi/agent/cache/pi-remote-call/helper-v1-<sha256>.py`; the directory is mode `0700` and the helper is `0600`. Each connection verifies the regular file, size, and SHA-256 before its first cached operation, and concurrent callers share that initialization. Cache installation uses a temporary file, `fsync`, and atomic rename. On first cached use per connection the helper checks up to 128 entries. It removes only user-owned, single-link regular helper files older than 30 days whose SHA-256 matches their filename, never the executing version. Small requests (up to 32 KiB JSON) use framed stdin instead of an SFTP request file. Larger requests retain private staging.
+Python is never installed by this extension. The helper runs without a daemon, remote Pi, Node.js, or MCP server. Its source is cached at `~/.pi/agent/cache/pi-remote-call/helper-v1-<sha256>.py`; the directory is mode `0700` and the helper is `0600`. Each connection verifies the regular file, size, and SHA-256 before its first cached operation, and concurrent callers share that initialization. Cache installation uses a temporary file, `fsync`, and atomic rename. On first cached use per connection the helper checks up to 128 entries. It removes only user-owned, single-link regular helper files older than 30 days whose SHA-256 matches their filename, never the executing version. Requests use byte-counted stdin frames, including large JSON payloads. Bash buffers a complete frame before dispatch (requires head -c); large scripts use a separate descriptor. Helper stdout and stderr are limited to 16 MiB and 64 KiB respectively.
 
 If the cache cannot be prepared, the helper source is sent inline instead. Fallback is selected before an operation starts: a Python operation that fails is never replayed through SFTP. Host status reports `helperCache` as `installed`, `hit`, or `inline` after initialization. Inline fallback also exposes a sanitized `helperCacheError` with the failed stage and reason.
 
@@ -138,7 +138,7 @@ Alternatively supply 1–64 disjoint ranges in one call. All edits use the same 
 {"host":"server-a","edits":[{"remove_from":"abcde","remove_to":"abcde","text":"first"},{"remove_from":"fghij","remove_to":"fghij","text":"last"}]}
 ~~~
 
-After confirmed writes, reuse the returned anchors directly. Preview includes complete replacement rows only (up to 24 rows / 4 KiB). Deletions have no new rows. Re-read omitted lines with anchors enabled.
+After confirmed writes, reuse the returned anchors directly. Diff sections use updated line numbers. Only + and context rows have live references. Preview returns up to 24 new rows / 4 KiB plus bounded removed text and up to two cached context lines on each side. References are invalidated on verified host identity changes. Eviction is page-based. Re-read omitted lines with anchors enabled.
 
 References belong to one session, host, absolute path and file revision. All lines of a range must have been served. Empty replacement text deletes the range. Other served rows can survive a confirmed anchored edit. External changes invalidate the entire revision; no fuzzy matching or automatic write retry. A stale edit may include a fresh page.
 
@@ -170,6 +170,21 @@ Creates parent directories and completely replaces the target. Python mode prese
 
 Both modes refuse non-UTF-8 input (`E_REMOTE_ENCODING`) and edit inputs over 8 MiB (`E_REMOTE_SIZE`). All replacements must exactly and uniquely match disjoint regions of the same original file. Empty, missing, duplicate, overlapping, and no-op edits fail before writing. BOM and existing LF/CRLF line endings are preserved. Results contain Pi-native `diff`, `patch`, and `firstChangedLine` details. Python mode performs the edit remotely and checks the file hash and metadata again immediately before replacement; a changed file is left untouched and returns `E_REMOTE_FILE_CHANGED`.
 
+## Optional modes in 0.8.0
+
+~~~json
+{"host":"server-a","path":"app.ts","match":"port","context":2,"anchors":true}
+{"host":"server-a","path":"app.ts","offset":"abcde","limit":10}
+{"host":"server-a","path":"app.ts","ifUnchanged":"summary"}
+{"host":"server-a","path":"app.log","cursor":"previous","tail":100}
+{"host":"server-a","command":"npm test","output":"both"}
+~~~
+
+- Search is literal, single-file UTF-8 up to 8 MiB. Limit counts result windows (default 20, max 100); context is 0–10. Overlapping hits already inside a window are not repeated. Use the continuation offset for more. A string offset requires a live anchor for this session, host, path and revision, and implies anchored mode.
+- Summary compares the requested text output, not the entire file. Omit it to force a full response. Python log cursor starts at the last 100 lines (or initial tail), then reads up to 50 KiB of appended UTF-8 per call. Replaced or truncated files restart at the beginning; same-inode rewrites are detected by a 256-byte checkpoint, not a complete hash. Cursor and summary caches hold 128 entries each.
+- Bash output both buffers a bounded head and tail, returning the first 20 and last 80 lines when truncated (20 KiB each). Default output still streams. Host list is compact; use status for details.
+- remote_edit accepts returnContext (0–10), returning fresh anchors around the first change where possible or candidate windows on a failed exact match. remote_write accepts createOnly:true. Existing content is checked again before replacement; external writers still have a small race before rename.
+
 ## Command
 
 ```text
@@ -178,7 +193,12 @@ Both modes refuse non-UTF-8 input (`E_REMOTE_ENCODING`) and edit inputs over 8 M
 /remote-call reload
 /remote-call status server-a
 /remote-call disconnect server-a
+/remote-call undo server-a
+/remote-call push server-a ./local.bin ~/upload.bin
+/remote-call pull server-a ~/result.bin ./download.bin
 ```
+
+Undo and transfers require an interactive confirmation. Undo checks session, verified identity and post-edit hash. It stores only the most recent supported edit per host (8 hosts, 2 MiB serialized inverse per host; Python exact edits additionally limit the saved original span to 256 KiB). No persistent history, write undo or redo. Transfers stream regular files or a new directory tree including hidden files, verify staged bytes using SHA-256 and refuse existing destinations. Parent directories must exist. Quote paths with spaces; no shell expansion beyond ~/ for home. Trees refuse links, unsafe child names, more than 10,000 entries or depth over 64. Files are individually verified; completed files may remain on interruption. No file content is sent to the model.
 
 By default connections close after 5 idle minutes, increasing by a minute per reuse within 60 seconds up to 15 minutes. A later reuse resets that window. After 30 seconds idle, callers share a read-only SFTP health check before dispatch. Failed checks retire the connection; commands and writes are never replayed. Connections close on session shutdown. Active calls keep the connection open. Cancelling the last waiting caller cancels setup, without disturbing other waiters. A later call reconnects on demand.
 
@@ -217,6 +237,7 @@ npm ci
 npm run check
 npm run smoke
 npm run bench  # Python 3; latency, Python allocations and JSON sizes, not SSH latency
+PI_BENCH_RTT=150 PI_BENCH_QUICK=1 npm run bench:ssh  # 3 samples, simulated RTT 0–500 ms
 npm run bench:ssh  # Linux/macOS loopback sshd; 20 samples per case, p50/p95 and mean SSH wire bytes
 ```
 

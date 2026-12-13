@@ -1,3 +1,4 @@
+import { delayed } from "./latency.ts";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { writeFile } from "node:fs/promises";
@@ -16,17 +17,23 @@ function bytes(connection: SshConnection) {
 
 async function measure(name: string, run: (i: number) => Promise<number>) {
 	const samples = [], sizes = [];
-	for (let i = 0; i < 20; i++) {
+	const count = process.env.PI_BENCH_QUICK ? 3 : 20;
+	for (let i = 0; i < count; i++) {
 		const start = performance.now();
 		sizes.push(await run(i));
 		samples.push(performance.now() - start);
 	}
 	samples.sort((a,b) => a - b);
-	console.log(JSON.stringify({ name, n: samples.length, p50_ms: +samples[9].toFixed(2), p95_ms: +samples[18].toFixed(2),
+	console.log(JSON.stringify({ name, rtt: Number(process.env.PI_BENCH_RTT ?? 0), n: samples.length, p50_ms: +samples[Math.ceil(count*.5)-1].toFixed(2), p95_ms: +samples[Math.ceil(count*.95)-1].toFixed(2),
 		mean_wire_bytes: Math.round(sizes.reduce((a,b) => a + b, 0) / sizes.length) }));
 }
 
 export async function benchmarkSSH(config: EffectiveSshConfig, root: string) {
+	const rtt = Number(process.env.PI_BENCH_RTT ?? 0);
+	return delayed(config,rtt,target => runSSH(target,root));
+}
+
+async function runSSH(config:EffectiveSshConfig,root:string) {
 	await measure("cold", async () => {
 		const conn = await SshConnection.connectResolved(config);
 		try { return bytes(conn); } finally { conn.close(); }

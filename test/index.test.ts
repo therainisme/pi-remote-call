@@ -59,7 +59,7 @@ test("reload validates before switching tool enums and rejects stale handles", a
 		assert.deepEqual(notices, ["error", "info"]);
 		assert.equal(tools.size, 6);
 		for (const tool of tools.values()) assert.deepEqual(tool.parameters.properties.host.enum, ["new"]);
-		await assert.rejects(old.execute("id", {host:"old", command:"true"}), {code:"E_CLOSED"});
+		await assert.rejects(old.execute("id", {host:"old", command:"true"}), {code:"E_UNKNOWN_HOST"});
 		await assert.rejects(tools.get("remote_bash").execute("id", {host:"old", command:"true"}), {code:"E_UNKNOWN_HOST"});
 	} finally {
 		if (previous === undefined) delete process.env.PI_REMOTE_CALL_CONFIG;

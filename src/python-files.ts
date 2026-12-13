@@ -16,6 +16,12 @@ export interface PythonFileRequest {
 	limit?: number;
 	fast?: boolean;
 	anchors?: boolean;
+	match?: string;
+	context?: number;
+	log?: unknown;
+	createOnly?: boolean;
+	feedback?: boolean;
+	returnContext?: number;
 	patch?: import("./anchors.ts").Patch;
 	tail?: number;
 	content?: string;
@@ -159,9 +165,10 @@ export async function pythonWriteFile(
 	content: string,
 	signal?: AbortSignal,
 	displayPath = path,
+	createOnly = false,
 ) {
 	throwIfAborted(signal);
-	await executor.runPythonFileOperation({ operation: "write", path, content }, signal);
+	await executor.runPythonFileOperation({ operation: "write", path, content, ...(createOnly ? { createOnly } : {}) }, signal);
 	return { content: [{ type: "text" as const, text: `Successfully wrote to ${displayPath}` }], details: undefined };
 }
 
@@ -171,10 +178,13 @@ export async function pythonEditFile(
 	edits: ExactEdit[],
 	signal?: AbortSignal,
 	displayPath = path,
+	feedback?: (result: Record<string, unknown>) => void,
+	returnContext?: number,
 ) {
 	if (edits.length === 0) throw new Error("Edit tool input is invalid. edits must contain at least one replacement.");
 	throwIfAborted(signal);
-	const response = record(await executor.runPythonFileOperation({ operation: "edit", path, displayPath, edits }, signal), "edit");
+	const response = record(await executor.runPythonFileOperation({ operation: "edit", path, displayPath, edits, ...(feedback ? { feedback:true, returnContext } : {}) }, signal), "edit");
+	feedback?.(response);
 	const details = record(response.details, "edit details") as unknown as EditToolDetails;
 	return {
 		content: [{ type: "text" as const, text: `Successfully replaced ${edits.length} block(s) in ${displayPath}.` }],
