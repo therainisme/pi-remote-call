@@ -49,7 +49,7 @@ jobs:
           sudo usermod -p '*' "$(whoami)"
       - run: npm run check
         env:
-          PI_REMOTE_CALL_E2E: ${{ runner.os == 'Linux' && '1' || '0' }}
+          PI_REMOTE_CALL_E2E: ${{ runner.os != 'Windows' && '1' || '0' }}
           PI_REMOTE_CALL_SSHD: /usr/sbin/sshd
       - run: npm run smoke
         env:

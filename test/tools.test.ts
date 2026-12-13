@@ -63,3 +63,31 @@ test("remote_hosts diagnose returns the failed stage and a sanitized error", asy
 	assert.equal("stack" in result.details.error, false);
 	assert.equal(result.details.stages.at(-1).status, "failed");
 });
+
+test("Bash timeout includes waiting for the host, before dispatch", async () => {
+	let bash!: any, active!: AbortSignal;
+	const pi = { registerTool: (tool: any) => { if (tool.name === "remote_bash") bash = tool; } } as unknown as ExtensionAPI;
+	const manager = { config: {hosts:["alpha"]}, use: (_: string, signal: AbortSignal) => {
+		active = signal;
+		return new Promise(() => {});
+	} } as unknown as HostManager;
+	registerRemoteTools(pi, manager);
+	await assert.rejects(bash.execute("id", { host: "alpha", command: "true", timeout: 1 }), {code: "E_TIMEOUT"});
+	assert(active.aborted);
+});
+
+test("six compact schemas and stable sanitized TUI headers", () => {
+	const tools: any[] = [];
+	registerRemoteTools({ registerTool: (tool: any) => tools.push(tool) } as unknown as ExtensionAPI,
+		{ config: {hosts:["alpha","beta"]} } as unknown as HostManager);
+	const bytes = tools.reduce((n, {name, description, parameters}) => n + Buffer.byteLength(JSON.stringify({ name, description, parameters })), 0);
+	assert(bytes < 3900, "schema budget: " + bytes);
+	const theme = { fg: (name: string, v: string) => name + ":" + v, bold: String };
+	for (const tool of tools) {
+		const render = () => tool.renderCall({ host: "alpha", path: "a\nb", content: "sensitive" }, theme, {durationMs: 42}).render(120).join("");
+		const s = render();
+		assert.match(s, /alpha.*a b.*42 ms/);
+		assert(!s.includes("sensitive"));
+		assert.equal(s, render());
+	}
+});

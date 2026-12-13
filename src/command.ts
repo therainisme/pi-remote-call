@@ -111,8 +111,9 @@ export async function executeRemote(
 			else if (!exitSeen) {
 				const error = new RemoteCallError("E_DISCONNECTED", `Remote command on ${connection.facts.alias} ended without an exit status or completion marker; its outcome is unknown`);
 				reject(mutatingFileOperation ? unknownRemoteFileOutcome(connection.facts.alias, mutatingFileOperation, error) : error);
-			} else if (exitCode === null && mutatingFileOperation) {
-				reject(unknownRemoteFileOutcome(connection.facts.alias, mutatingFileOperation, new Error("Remote helper terminated without a numeric exit code")));
+			} else if (exitCode === null) {
+				const error = new RemoteCallError("E_DISCONNECTED", "Remote process terminated without a numeric exit code; outcome unknown");
+				reject(mutatingFileOperation ? unknownRemoteFileOutcome(connection.facts.alias, mutatingFileOperation, error) : error);
 			} else resolve({ exitCode, missingExitStatus: false });
 		});
 		if (!connection.isOpen) disconnected();

@@ -144,3 +144,31 @@ test("registered SFTP tools preserve unaffected anchors and reject wrong session
 	await assert.rejects(call("remote_replace", first), /│external/);
 	assert.equal(file, "external\n");
 });
+
+test("one atomic SFTP batch returns reusable fresh anchors in file order", async () => {
+	let file = "a\r\nb\r\nc\r\nd";
+	let writes = 0, reads = 0;
+	const tools = toolsFor({ facts: { fileMode: "sftp", home: "/home/me" }, editOperations: () => ({
+		readFile: async () => { reads++; return Buffer.from(file); },
+		writeFile: async (_path: string, value: string) => { writes++; file = value; },
+	}) });
+	const call = (args: object) => tools.get("remote_replace").execute("id", { host: "alpha", ...args });
+	const read = await tools.get("remote_read").execute("id", { host: "alpha", path: "file", anchors: true });
+	const [a,b,c,d] = read.structuredContent.split("\n").map((line: string) => line.slice(0,5));
+	const change = (id: string, text: string) => ({ remove_from: id, remove_to: id, text });
+	await assert.rejects(call({ edits: [change(a,"one"), change(a,"two")] }), /Overlapping/);
+	await assert.rejects(call({ edits: [change(a,"one")], ...change(c,"three") }), /OR/);
+	await assert.rejects(call({ edits: [change(a,"one"), change("!", "two")] }), /STALE/);
+	assert.equal(writes, 0);
+	const result = await call({ edits: [change(c,"字"), change(a,"one\nextra")] });
+	assert.equal(file, "one\r\nextra\r\nb\r\n字\r\nd");
+	assert.equal(writes, 1);
+	assert.equal(reads, 2);
+	const preview = result.content[0].text;
+	assert.match(preview, /[a-z]{5}│one\n[a-z]{5}│extra\n[a-z]{5}│字/);
+	const fresh = preview.match(/([a-z]{5})│字/)[1];
+	await assert.rejects(call(change(c, "old")), /STALE/);
+	await call({ edits: [change(d,""), change(fresh,"new"), change(b,"B")] });
+	assert.equal(file, "one\r\nextra\r\nB\r\nnew");
+	assert.equal(writes, 2);
+});

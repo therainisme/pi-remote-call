@@ -64,3 +64,12 @@ test("lost SSH client settles a mutation even without a channel close event", as
 	connection.client.emit("close");
 	await assert.rejects(pending, { code: "E_REMOTE_FILE_UNKNOWN" });
 });
+
+test("a signal exit without numeric status is unknown, never success", async () => {
+	const { connection, channel } = fakeConnection();
+	const pending = connection.exec("true", "/tmp", { onData() {} });
+	await new Promise(resolve => setImmediate(resolve));
+	channel.emit("exit", null, "KILL");
+	channel.emit("close");
+	await assert.rejects(pending, { code: "E_DISCONNECTED" });
+});

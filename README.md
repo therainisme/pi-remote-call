@@ -1,6 +1,6 @@
 # pi-remote-call
 
-A local Pi extension that exposes six typed tools for operating SSH-accessible Linux hosts. It uses local SSH exec channels and SFTP. **Nothing is installed on the remote machines**: no remote Pi, Node.js, npm package, MCP server, agent, or daemon.
+A local Pi extension that exposes six typed tools for operating SSH-accessible Linux and macOS hosts. It uses local SSH exec channels and SFTP. **Nothing is installed on the remote machines**: no remote Pi, Node.js, npm package, MCP server, agent, or daemon.
 
 The extension adds `remote_*` tools. It never replaces Pi's local `bash`, `read`, `write`, or `edit` tools.
 
@@ -25,13 +25,13 @@ Remote machine:
 ### npm
 
 ```sh
-pi install npm:pi-remote-call@0.6.0
+pi install npm:pi-remote-call@0.7.0
 ```
 
 ### GitHub
 
 ```sh
-pi install git:github.com/therainisme/pi-remote-call@v0.6.0
+pi install git:github.com/therainisme/pi-remote-call@v0.7.0
 ```
 
 ### Local directory
@@ -53,7 +53,9 @@ Only aliases in `hosts[]` can be used. User, hostname, port, identity files, age
 
 Set `PI_REMOTE_CALL_CONFIG` to use a different local config path.
 
-Restart Pi after changing the allowlist. Connections are opened lazily and are not opened by `remote_hosts({action:"list"})`.
+Run `/remote-call reload` after changing the config. Invalid config leaves the current pool in place. A successful reload refreshes the six host enums, closes previous connections, cancels queued calls and clears anchors. Finish running writes before reloading.
+
+Optional version 1 settings: `maxConcurrentPerHost` (1–64, default 6) and `idleTimeoutSeconds` (1–86400, overrides adaptive idle time). Each alias has its own FIFO queue, including live diagnostics. Timeouts include queueing and SSH setup. Connections are opened lazily and are not opened by `remote_hosts({action:"list"})`.
 
 To prefer delayed SSH compression on a slow link, set OpenSSH's `Compression yes` for that alias. Each hop negotiates independently and can fall back to no compression. Leave it off for already compressed data.
 
@@ -70,7 +72,7 @@ If the cache cannot be prepared, the helper source is sent inline instead. Fallb
 
 ## Tools
 
-Every execution tool requires `host`. There is no global current host, so calls to different hosts can be made independently in the same turn.
+Every execution tool requires `host`. The terminal header uses a stable host color and shows the operation, target, status and elapsed time. There is no global current host, so calls to different hosts can be made independently in the same turn.
 
 ### `remote_hosts`
 
@@ -95,7 +97,7 @@ Every execution tool requires `host`. There is no global current host, so calls 
 }
 ```
 
-`cwd` defaults to the remote user's home directory. `timeout` is in whole seconds (1–86400). Output streaming, tail truncation, exit status, timeout handling, and result details use Pi's native bash implementation.
+`cwd` defaults to the remote user's home directory. `timeout` is in whole seconds (1–86400). When specified it covers the entire call, including connection setup. Output streaming, tail truncation, exit status, and result details use Pi's native bash implementation.
 
 ### `remote_read`
 
@@ -112,7 +114,7 @@ The example reads `~/notes/todo.md`. An optional `cwd` changes the base for rela
 
 File tools accept an optional integer `timeout` (1–86400 seconds, default 120), including time spent waiting for SSH. `offset` and `limit` are positive integers up to 2147483647. Set `fast: true` on Python text reads to stop at the page boundary (at most 2000 lines / 50 KiB of output). The continuation offset replaces the exact remaining count. SFTP and image reads reject fast mode.
 
-By default, text pagination and head truncation match Pi's native read behavior. In Python mode, the remote helper scans the file and returns only the selected range and pagination metadata. In SFTP mode, native read streams the file to the local machine as in 0.1.1. Supported images are always read over SFTP and returned as native Pi image content.
+Python automatically stops at the page boundary for files over 16 MiB, or at least 1 MiB with an explicit limit. Use `fast: false` to force exact line counts. This policy does not apply to tail, anchors, images or SFTP. In Python mode, the remote helper scans the file and returns only the selected range and pagination metadata. In SFTP mode, native read streams the file to the local machine as in 0.1.1. Supported images are always read over SFTP and returned as native Pi image content.
 
 ### Fast log tails (Python text only)
 
@@ -130,7 +132,15 @@ Read with `anchors: true` to get five-letter references. Ordinary reads and exac
 | --- | --- |
 | remote_replace | `{"host":"server-a","remove_from":"abcde","remove_to":"abcde","text":"const enabled = true;"}` |
 
-References belong to one session, host, absolute path and file revision. All lines of a range must have been served. Empty replacement text deletes the range. Re-read changed lines; other served rows can survive a confirmed anchored edit. External changes invalidate the entire revision; no fuzzy matching or automatic write retry. A stale edit may include a fresh page.
+Alternatively supply 1–64 disjoint ranges in one call. All edits use the same original revision and file. One lock and one atomic replacement cover the batch; a failed validation does not partially apply it.
+
+~~~json
+{"host":"server-a","edits":[{"remove_from":"abcde","remove_to":"abcde","text":"first"},{"remove_from":"fghij","remove_to":"fghij","text":"last"}]}
+~~~
+
+After confirmed writes, reuse the returned anchors directly. Preview includes complete replacement rows only (up to 24 rows / 4 KiB). Deletions have no new rows. Re-read omitted lines with anchors enabled.
+
+References belong to one session, host, absolute path and file revision. All lines of a range must have been served. Empty replacement text deletes the range. Other served rows can survive a confirmed anchored edit. External changes invalidate the entire revision; no fuzzy matching or automatic write retry. A stale edit may include a fresh page.
 
 Anchored reads support UTF-8 text up to 8 MiB, 2000 complete rows or 32 KiB per page. Use plain reads for oversized lines. Python computes the full revision remotely and sends just the page; SFTP downloads the file. Anchors live in memory (16,000 rows / 8 MiB of row text) and expire on eviction or shutdown. They do not share state with the local Hashline extension. See src/vendor for the MIT-licensed source attribution.
 
@@ -165,11 +175,12 @@ Both modes refuse non-UTF-8 input (`E_REMOTE_ENCODING`) and edit inputs over 8 M
 ```text
 /remote-call
 /remote-call list
+/remote-call reload
 /remote-call status server-a
 /remote-call disconnect server-a
 ```
 
-Connections close after five idle minutes or during Pi session shutdown. Active calls keep the connection open. Cancelling the last waiting caller cancels setup, without disturbing other waiters. A later call reconnects on demand.
+By default connections close after 5 idle minutes, increasing by a minute per reuse within 60 seconds up to 15 minutes. A later reuse resets that window. After 30 seconds idle, callers share a read-only SFTP health check before dispatch. Failed checks retire the connection; commands and writes are never replayed. Connections close on session shutdown. Active calls keep the connection open. Cancelling the last waiting caller cancels setup, without disturbing other waiters. A later call reconnects on demand.
 
 ## Failure behavior
 
@@ -186,11 +197,11 @@ Connections close after five idle minutes or during Pi session shutdown. Active 
 
 - `ProxyJump` (including comma-separated hops) and `ProxyCommand` are supported. Every SSH hop requires noninteractive authentication and its own verified `known_hosts` entry. ProxyCommand supports `%h`, `%p`, `%r`, `%n`, and `%%` expansion.
 - Standard `known_hosts` public keys are supported. CA-based `@cert-authority` trust fails explicitly: the current `ssh2` transport cannot verify certificate host-key handshakes. It must not be bypassed with a plain-key assumption.
-- Remote targets are Linux/Bash systems, not Windows shells.
+- Remote targets are Linux and macOS with Bash, not Windows shells. On macOS the Python helper uses system copyfile(3) for ACLs and extended attributes and refuses replacements with BSD flags. SFTP does not offer these metadata guarantees.
 - Remote paths use POSIX `/`. Local Windows is supported. However, when Pi runs on Windows, `remote_read` cannot address a remote POSIX file name containing a literal backslash (`\`), because Pi's native read parser treats it as a path separator. Normal `/` paths and the other remote tools are unaffected.
 - No interactive terminal, port forwarding, remote Pi worker, or separate search tool. Use `remote_bash` with existing remote tools such as `rg` for search.
 - SFTP streams reads and downloads the original for edits. Race checks require additional full-content reads. Use Python mode for large remote text files.
-- Python edit loads file content into remote memory. Default read retains only the requested lines but scans to EOF for exact `totalFileLines`, matching Pi's native read behavior. Atomic rename reduces partial-file writes but cannot eliminate the small check/rename race or make a disconnected operation's outcome certain.
+- Python edit loads file content into remote memory. Exact-count reads retain only the requested lines but scan to EOF for `totalFileLines`. Atomic rename reduces partial-file writes but cannot eliminate the small check/rename race or make a disconnected operation's outcome certain.
 - Python mode refuses hard-linked files, special mode bits, and metadata it cannot preserve. SFTP cannot reliably preserve owner, group, hard links or extended attributes; use Python mode for those files.
 
 ## Releasing
@@ -206,13 +217,14 @@ npm ci
 npm run check
 npm run smoke
 npm run bench  # Python 3; latency, Python allocations and JSON sizes, not SSH latency
+npm run bench:ssh  # Linux/macOS loopback sshd; 20 samples per case, p50/p95 and mean SSH wire bytes
 ```
 
 `npm run smoke` packs and installs the tarball in a temporary project and loads all six tools through the real Pi loader. CI tests Pi 1.7.0 and latest, Node 22/24 and Python 3.8/3.12. Dependabot proposes weekly npm and Actions upgrades for review after CI.
 
-`npm run check` typechecks, builds, and runs unit/integration tests. It does not open SSH connections unless `PI_REMOTE_CALL_E2E=1` is explicitly set on Linux.
+`npm run check` typechecks, builds, and runs unit/integration tests. It does not open SSH connections unless `PI_REMOTE_CALL_E2E=1` is explicitly set on Linux or macOS. The SSH benchmark uses generated loopback keys and a temporary fixture, not the configured hosts.
 
-Helper integration tests run when `python3` is available. Set `PI_REMOTE_CALL_PYTHON` to select a specific local interpreter; CI provisions Python explicitly. Ordinary local tests do not open SSH connections. Ubuntu CI additionally installs OpenSSH server and sets `PI_REMOTE_CALL_E2E=1` to run direct, ProxyJump, ProxyCommand, file-operation, host-key diagnostics, session loss, cancellation, disconnects immediately before/after atomic rename, cache corruption/fallback, and injected `fsync` failure against temporary local `sshd` instances with generated keys and random ports.
+Helper integration tests run when `python3` is available. Set `PI_REMOTE_CALL_PYTHON` to select a specific local interpreter; CI provisions Python explicitly. Ordinary local tests do not open SSH connections. Ubuntu CI installs OpenSSH server; Ubuntu and macOS CI set `PI_REMOTE_CALL_E2E=1` to run direct, ProxyJump, ProxyCommand, file-operation, host-key diagnostics, session loss, cancellation, disconnects immediately before/after atomic rename (Linux only), xattr preservation (macOS only), cache corruption/fallback, and injected `fsync` failure against temporary local `sshd` instances with generated keys and random ports.
 
 Package layout:
 
@@ -224,10 +236,10 @@ src/transport.ts      SSH connection, authentication and host-key verification
 src/command.ts        Bash channels and watchdog
 src/python-runner.ts  one-shot helper execution
 src/helper-cache.ts   helper cache installation and verification
-src/deadline.ts       file deadlines and cancellation
+src/deadline.ts       file and command deadlines
 src/sftp.ts           SFTP streams, directories, atomic writes
 src/file-tools.ts     remote POSIX paths, exact edits, native result details
-src/config.ts         allowlist-only configuration
+src/config.ts         allowlist and connection limits
 src/python-files.ts    Python result validation and native read formatting
 src/remote_helper.py   one-shot remote text read/write/edit helper
 src/remote-helper.ts   helper source identity and versioned cache path

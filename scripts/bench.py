@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as directory:
     path = os.path.join(directory, "fixture.log")
     with open(path, "wb") as f:
         f.write((b"x" * 127 + b"\n") * 65536)
-    for case, args in [("full", dict(limit=100)), ("fast", dict(limit=100, fast=True)),
+    for case, args in [("full", dict(limit=100, fast=False)), ("auto", dict(limit=100)), ("fast", dict(limit=100, fast=True)),
                        ("tail", dict(tail=100)), ("anchors", dict(limit=100, anchors=True))]:
         measure(case, dict(operation="read", path=path, **args))
     with open(path, "wb") as f:

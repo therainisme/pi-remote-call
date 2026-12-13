@@ -41,7 +41,7 @@ async function runCommand(args: string, ctx: ExtensionCommandContext, manager: H
 				ctx.ui.notify(manager.close(host) ? `Disconnected: ${host}` : `Not connected: ${host}`, "info");
 				return;
 			default:
-				ctx.ui.notify("Usage: /remote-call [list] | status <alias> | disconnect <alias>", "warning");
+				ctx.ui.notify("Usage: /remote-call [list] | reload | status <alias> | disconnect <alias>", "warning");
 		}
 	} catch (error) {
 		ctx.ui.notify(errorMessage(error), "error");
@@ -49,11 +49,24 @@ async function runCommand(args: string, ctx: ExtensionCommandContext, manager: H
 }
 
 export default function piRemoteCall(pi: ExtensionAPI): void {
-	const manager = new HostManager(loadConfig());
-	const clearAnchors = registerRemoteTools(pi, manager);
+	let manager = new HostManager(loadConfig());
+	let clearAnchors = registerRemoteTools(pi, manager);
 	pi.registerCommand("remote-call", {
-		description: "List, check, or disconnect remote-call SSH hosts",
-		handler: (args, ctx) => runCommand(args, ctx, manager),
+		description: "List, check, disconnect or reload remote-call SSH hosts",
+		handler: async (args, ctx) => {
+			if (args.trim() !== "reload") return runCommand(args, ctx, manager);
+			try {
+				const next = new HostManager(loadConfig());
+				const clearNext = registerRemoteTools(pi, next);
+				manager.retire();
+				clearAnchors();
+				manager = next;
+				clearAnchors = clearNext;
+				ctx.ui.notify("Reloaded: " + manager.config.hosts.join(", "), "info");
+			} catch (error) {
+				ctx.ui.notify(errorMessage(error), "error");
+			}
+		},
 	});
-	pi.on("session_shutdown", () => { clearAnchors(); manager.closeAll(); });
+	pi.on("session_shutdown", () => { clearAnchors(); manager.retire(); });
 }

@@ -88,3 +88,54 @@ test("numeric arguments reject out-of-range and non-integer values", () => {
 	}
 	assert.throws(() => validateNumber("timeout", 86401));
 });
+
+test("per-host admission is FIFO, cancelable and independent across aliases", async t => {
+	t.mock.method(SshConnection, "connect", async () => fake());
+	const manager = new HostManager({ ...config, hosts: ["alpha","beta"], maxConcurrentPerHost: 1 });
+	const cancel = new AbortController();
+	let release!: () => void;
+	const gate = new Promise<void>(resolve => { release = resolve; });
+	const order: number[] = [];
+	const first = manager.use("alpha", undefined, async () => gate);
+	const next = manager.use("alpha", undefined, async () => { order.push(2); });
+	const skipped = manager.use("alpha", cancel.signal, async () => assert.fail());
+	const last = manager.use("alpha", undefined, async () => { order.push(3); });
+	cancel.abort();
+	await assert.rejects(skipped, {name: "AbortError"});
+	await manager.use("beta", undefined, async () => { order.push(1); });
+	assert.deepEqual(order, [1]);
+	release();
+	await Promise.all([first, next, last]);
+	assert.deepEqual(order, [1,2,3]);
+	manager.retire();
+	await assert.rejects(manager.use("alpha", undefined, async () => assert.fail()), { code: "E_CLOSED" });
+});
+
+test("after inactivity a failed health probe reconnects once; a failed callback is never replayed", async t => {
+	let now = 0, attempts = 0, probes = 0, calls = 0;
+	t.mock.method(Date, "now", () => now);
+	t.mock.method(SshConnection, "connect", async () => {
+		attempts++;
+		return Object.assign(fake(), { checkAlive: async () => { probes++; throw Error("lost"); } });
+	});
+	const manager = new HostManager(config);
+	await manager.use("alpha", undefined, async () => {});
+	now += 35_000;
+	await Promise.all([1,2].map(() => manager.use("alpha", undefined, async () => {})));
+	await assert.rejects(manager.use("alpha", undefined, async () => { calls++; throw Error("disconnected"); }));
+	assert.deepEqual([probes, attempts, calls], [1,2,1]);
+	manager.closeAll();
+});
+
+test("adaptive idle expires after 5 minutes plus recent reuses; explicit seconds win", async t => {
+	t.mock.timers.enable({apis: ["setTimeout", "Date"]});
+	t.mock.method(SshConnection, "connect", async () => fake());
+	for (const seconds of [undefined, 20]) {
+		const manager = new HostManager({...config, idleTimeoutSeconds: seconds});
+		for (let i = 0; i < 3; i++) await manager.use("alpha", undefined, async () => {});
+		t.mock.timers.tick((seconds ?? 420) * 1000 - 1);
+		assert(manager.list()[0].connected);
+		t.mock.timers.tick(1);
+		assert(!manager.list()[0].connected);
+	}
+});
