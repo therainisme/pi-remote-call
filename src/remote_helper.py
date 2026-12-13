@@ -250,14 +250,6 @@ def bounded_lines(source):
 def read_operation(request):
     if request.get("anchors"):
         return anchor_page(request)
-    if request.get("batch"):
-        results = []
-        for path in request["batch"]:
-            try:
-                results.append({"result": read_operation(dict(request, path=path, batch=None, fast=True))})
-            except (OSError, HelperError) as error:
-                results.append({"error": str(error)})
-        return results
     path = request["path"]
     offset = request.get("offset")
     limit = request.get("limit")

@@ -17,7 +17,7 @@ test("extension entry loads the example config and registers tools, command, and
 	} as unknown as ExtensionAPI;
 	try {
 		piRemoteCall(pi);
-		assert.equal(tools.length, 9);
+		assert.equal(tools.length, 6);
 		assert.equal(typeof command, "function");
 		assert.equal(typeof shutdown, "function");
 		const notices: string[] = [];

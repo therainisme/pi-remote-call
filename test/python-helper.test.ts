@@ -226,15 +226,14 @@ test("reverse tail handles final LF, a huge preceding line, and no trailing LF",
 	});
 });
 
-test("stdin batch has independent errors and one response", pythonOptions, () => {
+test("stdin read accepts a single framed request", pythonOptions, () => {
 	withTempDir(dir => {
 		const path = join(dir, "file");
 		writeFileSync(path, "abc\ndef");
-		const input = JSON.stringify({ operation: "read", path, batch: [path, path + 'missing'], limit: 1 }) + "\n";
+		const input = JSON.stringify({ operation: "read", path, limit: 1 }) + "\n";
 		const out = spawnSync(python!, [helper, "-"], { input, encoding: "utf8" });
 		const { result } = JSON.parse(out.stdout);
-		assert.equal(result[0].result.content, "abc");
-		assert(result[1].error);
+		assert.equal(result.content, "abc");
 	});
 });
 

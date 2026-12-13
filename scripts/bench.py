@@ -34,8 +34,7 @@ with tempfile.TemporaryDirectory() as directory:
     with open(path, "wb") as f:
         f.write((b"x" * 127 + b"\n") * 65536)
     for case, args in [("full", dict(limit=100)), ("fast", dict(limit=100, fast=True)),
-                       ("tail", dict(tail=100)), ("anchors", dict(limit=100, anchors=True)),
-                       ("batch", dict(batch=[path] * 4, limit=100))]:
+                       ("tail", dict(tail=100)), ("anchors", dict(limit=100, anchors=True))]:
         measure(case, dict(operation="read", path=path, **args))
     with open(path, "wb") as f:
         f.write(b"x" * 8388608)

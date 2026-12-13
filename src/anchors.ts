@@ -4,7 +4,6 @@ import { anchorAt, ANCHOR_COUNT } from "./vendor/hashline/alphabet.ts";
 import { HASH_PROBE_STRIDE, initHasher, lineChecksum } from "./vendor/hashline/hash.ts";
 import { fmtRow, planEdit } from "./vendor/hashline/apply.ts";
 import { resEdit } from "./vendor/hashline/resolve.ts";
-import { scanMatchRange } from "./vendor/match-isolation.ts";
 import { splitLines } from "./vendor/utils.ts";
 import { RemoteCallError, unknownRemoteFileOutcome } from "./errors.ts";
 import { MAX_EDIT_BYTES } from "./sftp.ts";
@@ -13,9 +12,7 @@ import type { SshConnection } from "./transport.ts";
 // Only complete, served lines are addressable. Offsets are UTF-8 bytes, not UTF-16 indices.
 export interface Page { hash: string; start: number; raw: string; more: boolean; previousEnding: string }
 export interface Patch { hash: string; start: number; end: number; replacement: string }
-export type Change = { remove_from: string; remove_to: string; text: string }
-	| { anchor: string; direction: "before" | "after"; text: string }
-	| { replace_from: string; replace_to: string; match: string; replacement: string; allowEmbeddedMatch?: boolean };
+export type Change = { remove_from: string; remove_to: string; text: string };
 interface Row { id: string; line: number; start: number; value: string; ending: string; previousEnding: string }
 interface FileState { host: string; path: string; session: string; hash: string; rows: Map<number, Row> }
 const PAGE_BYTES = 32768;
@@ -109,8 +106,7 @@ export class AnchorStore {
 
 	async plan(session: string, host: string, change: Change, signal?: AbortSignal) {
 		await initHasher();
-		const [from, to] = "anchor" in change ? [change.anchor, change.anchor] : "match" in change
-			? [change.replace_from, change.replace_to] : [change.remove_from, change.remove_to];
+		const { remove_from: from, remove_to: to } = change;
 		const a = this.owners.get(from), b = this.owners.get(to);
 		if (!a || !b || a.file !== b.file || a.file.session !== session || a.file.host !== host || a.row.line > b.row.line) throw stale();
 		const { file } = a;
@@ -124,32 +120,14 @@ export class AnchorStore {
 		const served = new Map(rows.map(r => [r.id, lineChecksum(r.value)]));
 		const first = a.row, last = b.row;
 		const newline = first.ending || first.previousEnding || "\n";
-		let start = first.start, end = last.start + Buffer.byteLength(last.value + last.ending);
-		let replacement: string;
-		if ("match" in change) {
-			const { match, allowEmbeddedMatch } = change;
-			if (!match || /[\r\n]/.test(match)) throw new Error("match must be a single nonempty line fragment");
-			const scan = scanMatchRange({ lines, anchors: ids, matchText: match, firstLine: first.line });
-			if (!scan.occurrences) throw new Error("No matches in range");
-			if (scan.violations.length && !allowEmbeddedMatch) throw new Error("[E_MATCH_NOT_ISOLATED] Embedded match");
-			if (scan.occurrences * Buffer.byteLength(change.replacement) > MAX_EDIT_BYTES) throw new Error("Replacement too large");
-			replacement = rows.map(r => r.value.replaceAll(match, () => change.replacement.replace(/\r\n?|\n/g, r.ending || newline)) + r.ending).join("");
-		} else {
-			const input = resEdit({ remove_from: from, remove_to: to, text: change.text });
-			const { resolved } = planEdit(lines.join("\n"), input, ids, { baseFileLines: lines, servedHashes: served, signal });
-			const parts = resolved.content_lines;
-			if ("anchor" in change) {
-				if (!parts.length) throw new Error("Insert requires text");
-				if (change.direction === "before") { end = start; replacement = parts.join(newline) + newline; }
-				else { start = end; replacement = (last.ending ? "" : newline) + parts.join(newline) + last.ending; }
-			} else if (!parts.length) {
-				replacement = "";
-				if (!last.ending) start -= first.previousEnding.length;
-			} else {
-				replacement = parts.map((v,i) => v + (i < parts.length - 1 ? rows[i]?.ending || newline :
-					last.ending || (/[\r\n]$/.test(change.text) ? newline : ""))).join("");
-			}
-		}
+		let start = first.start;
+		const end = last.start + Buffer.byteLength(last.value + last.ending);
+		const input = resEdit({ remove_from: from, remove_to: to, text: change.text });
+		const { resolved } = planEdit(lines.join("\n"), input, ids, { baseFileLines: lines, servedHashes: served, signal });
+		const parts = resolved.content_lines;
+		if (!parts.length && !last.ending) start -= first.previousEnding.length;
+		const replacement = parts.map((v, i) => v + (i < parts.length - 1 ? rows[i]?.ending || newline :
+			last.ending || (/[\r\n]$/.test(change.text) ? newline : ""))).join("");
 		if (replacement.includes("\0") || Buffer.byteLength(replacement) > MAX_EDIT_BYTES) throw new Error("Invalid replacement");
 		if (start === first.start && end > start && replacement === rows.map(r => r.value + r.ending).join("")) throw new Error("No changes");
 		const patch = { hash: file.hash, start, end, replacement };
@@ -160,14 +138,13 @@ export class AnchorStore {
 			if (this.files.get(key) !== file || file.hash !== patch.hash) return;
 			const size = Buffer.byteLength(replacement);
 			const shift = size - (end - start);
-			const removed = "anchor" in change ? 0 : rows.length;
 			const lineShift = (replacement.match(/\n/g)?.length ?? 0) -
-				(removed ? rows.filter(r => r.ending).length + Number(start < first.start) : 0);
+				rows.filter(r => r.ending).length - Number(start < first.start);
 			const kept = new Map<number, Row>();
 			for (const row of file.rows.values()) {
 				const rowEnd = row.start + Buffer.byteLength(row.value + row.ending);
 				// A deletion at EOF can consume the preceding row's terminator.
-				if ((removed && row.line >= first.line && row.line <= last.line) ||
+				if ((row.line >= first.line && row.line <= last.line) ||
 					(row.start < start && rowEnd > start) || (!row.ending && rowEnd === start)) {
 					this.owners.delete(row.id);
 					this.bytes -= Buffer.byteLength(row.value);

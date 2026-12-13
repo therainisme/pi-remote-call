@@ -34,7 +34,7 @@ test("identical text in different rows, hosts, files and sessions cannot alias",
 	}
 	await f.edit({ remove_from: ids[1], remove_to: ids[1], text: "new" });
 	assert.equal(f.content(), "same\nnew\nsame\n");
-	await assert.rejects(f.edit({ anchor: ids[1], direction: "before", text: "x" }), /STALE/);
+	await assert.rejects(f.edit({ remove_from: ids[1], remove_to: ids[1], text: "x" }), /STALE/);
 });
 
 test("reject holes and changes beyond canonical checksum prefix", async () => {
@@ -49,15 +49,11 @@ test("reject holes and changes beyond canonical checksum prefix", async () => {
 	assert.notEqual(f.read()[0], a);
 });
 
-test("Unicode offsets, CRLF, BOM, literal dollar signs and identifier isolation survive edits", async () => {
+test("Unicode offsets, CRLF, BOM, and literal dollar signs survive edits", async () => {
 	const f = fixture("\ufeff猫\r\nfoo foobar\r\nend");
 	const [,id] = f.read();
-	const match = { replace_from: id, replace_to: id, match: "foo", replacement: "$&" };
-	await assert.rejects(f.edit(match), /NOT_ISOLATED/);
-	await f.edit({ ...match, allowEmbeddedMatch: true });
-	assert.equal(f.content(), "\ufeff猫\r\n$& $&bar\r\nend");
-	await f.edit({ anchor: f.read()[2], direction: "after", text: "尾" });
-	assert.equal(f.content(), "\ufeff猫\r\n$& $&bar\r\nend\r\n尾");
+	await f.edit({ remove_from: id, remove_to: id, text: "$& $&bar\nend" });
+	assert.equal(f.content(), "\ufeff猫\r\n$& $&bar\r\nend\r\nend");
 	const [last] = f.read(4, 1);
 	await f.edit({ remove_from: last, remove_to: last, text: "" });
 	assert.equal(f.content(), "\ufeff猫\r\n$& $&bar\r\nend");
@@ -68,7 +64,7 @@ test("session shutdown invalidates issued anchors, oversized lines are never ser
 	const [anchor] = f.read();
 	assert.throws(() => f.read(2), /32 KiB/);
 	f.store.clear();
-	await assert.rejects(f.edit({ anchor, direction: "after", text: "new" }), /STALE/);
+	await assert.rejects(f.edit({ remove_from: anchor, remove_to: anchor, text: "new" }), /STALE/);
 });
 
 test("confirmed changes rebase later served anchors including Unicode offsets", async () => {

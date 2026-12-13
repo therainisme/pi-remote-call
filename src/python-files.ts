@@ -18,7 +18,6 @@ export interface PythonFileRequest {
 	anchors?: boolean;
 	patch?: import("./anchors.ts").Patch;
 	tail?: number;
-	batch?: string[];
 	content?: string;
 	edits?: ExactEdit[];
 }
@@ -65,7 +64,7 @@ export function supportsPythonReadRange(offset?: number, limit?: number): boolea
 		&& (limit === undefined || (Number.isInteger(limit) && limit >= 0));
 }
 
-export function readResult(value: unknown): PythonReadResult {
+function readResult(value: unknown): PythonReadResult {
 	const result = record(value, "read");
 	return {
 		partial: result.partial === true,

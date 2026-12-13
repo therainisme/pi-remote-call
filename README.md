@@ -1,6 +1,6 @@
 # pi-remote-call
 
-A local Pi extension that exposes nine typed tools for operating SSH-accessible Linux hosts. It uses local SSH exec channels and SFTP. **Nothing is installed on the remote machines**: no remote Pi, Node.js, npm package, MCP server, agent, or daemon.
+A local Pi extension that exposes six typed tools for operating SSH-accessible Linux hosts. It uses local SSH exec channels and SFTP. **Nothing is installed on the remote machines**: no remote Pi, Node.js, npm package, MCP server, agent, or daemon.
 
 The extension adds `remote_*` tools. It never replaces Pi's local `bash`, `read`, `write`, or `edit` tools.
 
@@ -114,10 +114,9 @@ File tools accept an optional integer `timeout` (1–86400 seconds, default 120)
 
 By default, text pagination and head truncation match Pi's native read behavior. In Python mode, the remote helper scans the file and returns only the selected range and pagination metadata. In SFTP mode, native read streams the file to the local machine as in 0.1.1. Supported images are always read over SFTP and returned as native Pi image content.
 
-### Fast log tails and batched reads (Python text only)
+### Fast log tails (Python text only)
 
 - `remote_read({host, path, tail: 100})` scans backwards in 64 KiB blocks. Use 1–2000 lines, without offset, limit, fast or anchors. Long lines are scanned in bounded chunks. For tails exceeding the output budget, request fewer lines.
-- `remote_read_many({host, paths: ["a.ts", "b.ts"], limit: 100})` uses one helper request for up to eight files. Limit is per file; missing paths report their own errors. Use plain remote_read on SFTP-only hosts.
 
 ### Hashline edits
 
@@ -130,10 +129,8 @@ Read with `anchors: true` to get five-letter references. Ordinary reads and exac
 | Tool | Example arguments |
 | --- | --- |
 | remote_replace | `{"host":"server-a","remove_from":"abcde","remove_to":"abcde","text":"const enabled = true;"}` |
-| remote_insert | `{"host":"server-a","anchor":"abcde","direction":"after","text":"// new line"}` |
-| remote_replace_match | `{"host":"server-a","replace_from":"abcde","replace_to":"abcde","match":"true","replacement":"false"}` |
 
-References belong to one session, host, absolute path and file revision. All lines of a range must have been served. Empty replacement text deletes the range. Embedded identifier matches require `allowEmbeddedMatch: true`. Re-read changed lines; other served rows can survive a confirmed anchored edit. External changes invalidate the entire revision; no fuzzy matching or automatic write retry. A stale edit may include a fresh page.
+References belong to one session, host, absolute path and file revision. All lines of a range must have been served. Empty replacement text deletes the range. Re-read changed lines; other served rows can survive a confirmed anchored edit. External changes invalidate the entire revision; no fuzzy matching or automatic write retry. A stale edit may include a fresh page.
 
 Anchored reads support UTF-8 text up to 8 MiB, 2000 complete rows or 32 KiB per page. Use plain reads for oversized lines. Python computes the full revision remotely and sends just the page; SFTP downloads the file. Anchors live in memory (16,000 rows / 8 MiB of row text) and expire on eviction or shutdown. They do not share state with the local Hashline extension. See src/vendor for the MIT-licensed source attribution.
 
@@ -211,7 +208,7 @@ npm run smoke
 npm run bench  # Python 3; latency, Python allocations and JSON sizes, not SSH latency
 ```
 
-`npm run smoke` packs and installs the tarball in a temporary project and loads all nine tools through the real Pi loader. CI tests Pi 1.7.0 and latest, Node 22/24 and Python 3.8/3.12. Dependabot proposes weekly npm and Actions upgrades for review after CI.
+`npm run smoke` packs and installs the tarball in a temporary project and loads all six tools through the real Pi loader. CI tests Pi 1.7.0 and latest, Node 22/24 and Python 3.8/3.12. Dependabot proposes weekly npm and Actions upgrades for review after CI.
 
 `npm run check` typechecks, builds, and runs unit/integration tests. It does not open SSH connections unless `PI_REMOTE_CALL_E2E=1` is explicitly set on Linux.
 
@@ -221,7 +218,7 @@ Package layout:
 
 ```text
 src/index.ts          extension entry and /remote-call command
-src/tools.ts          nine typed tool registrations
+src/tools.ts          six typed tool registrations
 src/host-manager.ts   per-alias lazy connection reuse
 src/transport.ts      SSH connection, authentication and host-key verification
 src/command.ts        Bash channels and watchdog

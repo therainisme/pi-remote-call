@@ -9,7 +9,7 @@ import { fileDeadline, validateNumber } from "./deadline.ts";
 import { Type } from "typebox";
 import { editRemoteFile, remoteReadOperations, writeRemoteFile } from "./file-tools.ts";
 import type { HostManager } from "./host-manager.ts";
-import { formatPythonRead, readResult, pythonEditFile, pythonReadFile, pythonWriteFile, supportsPythonReadRange } from "./python-files.ts";
+import { pythonEditFile, pythonReadFile, pythonWriteFile, supportsPythonReadRange } from "./python-files.ts";
 import { detectImageMimeType } from "./sftp.ts";
 import { resolveRemotePath } from "./remote-path.ts";
 import { ConnectionDiagnosticLog, connectionDiagnosticError } from "./diagnostics.ts";
@@ -19,7 +19,7 @@ const namespace = {
 	aliases: ["remote_call"],
 	description: "Shell and file tools on configured SSH hosts; no remote Pi or agent is installed.",
 	instructions:
-		"All tools except remote_hosts require host. Use remote_read with anchors:true before remote_replace, remote_replace_match or remote_insert. remote_hosts requires host only when action=diagnose. host must exactly match an entry in the configured hosts[] SSH alias allowlist. cwd defaults to the remote user's home directory.",
+		"All tools except remote_hosts require host. Use remote_read with anchors:true before remote_replace. remote_hosts requires host only when action=diagnose. host must exactly match an entry in the configured hosts[] SSH alias allowlist. cwd defaults to the remote user's home directory.",
 };
 
 function textResult(text: string, details: unknown) {
@@ -224,29 +224,6 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager) {
 		},
 	}));
 
-	pi.registerTool(defineTool({
-		name: "remote_read_many", label: "Remote Read Many", namespace,
-		description: "Read up to eight text files on one Python host in a single helper request. Returns per-file results.",
-		annotations: { readOnlyHint: true, openWorldHint: true },
-		parameters: Type.Object({ host: hostSchema, cwd: cwdSchema, timeout: timeoutSchema,
-			paths: Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: 8 }),
-			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000 })) }),
-		async execute(_id, { host, paths, cwd, timeout, limit = 100 }, parent) {
-			validateNumber("limit", limit);
-			if (!paths.length || paths.length > 8 || limit > 2000) throw new Error("Expected 1–8 paths and limit <= 2000");
-			return fileDeadline(host, "read", timeout, parent, signal => manager.use(host, signal, async connection => {
-				if (connection.facts.fileMode !== "python") throw new Error("Batch reads require Python");
-				const batch = paths.map(p => resolveRemotePath(connection.facts.home, p, cwd ?? "~"));
-				if (batch.some(detectImageMimeType)) throw new Error("Batch reads require text");
-				const results = await connection.runPythonFileOperation({ operation: "read", path: batch[0], batch, limit }, signal);
-				if (!Array.isArray(results) || results.length !== batch.length) throw new Error("Invalid batch response");
-				const blocks = results.map((r,i) => ({ type: "text" as const, text: paths[i] + ":\n" + (r.error ??
-					formatPythonRead(paths[i], 1, limit, readResult(r.result)).structuredContent) }));
-				return { content: blocks, details: { paths } };
-			}));
-		},
-	}));
-
 	async function changeRows(host: string, timeout: number | undefined, change: Change, session: string, parent?: AbortSignal) {
 		return fileDeadline(host, "edit", timeout, parent, async signal => {
 			const { path, patch, offset, commit } = await anchors.plan(session, host, change, signal);
@@ -272,29 +249,11 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager) {
 		});
 	}
 	const ref = Type.String({ pattern: "^[a-z]{5}$", description: "Anchor from remote_read on this host" });
-	const common = { namespace, annotations: { destructiveHint: true, openWorldHint: true } };
-	const target = { host: hostSchema, timeout: timeoutSchema };
-	pi.registerTool(defineTool({ ...common,
-		name: "remote_replace", label: "Remote Replace",
+	pi.registerTool(defineTool({
+		name: "remote_replace", label: "Remote Replace", namespace,
+		annotations: { destructiveHint: true, openWorldHint: true },
 		description: "Replace an inclusive served anchor range. Empty text deletes it. Re-read changed rows.",
-		parameters: Type.Object({ ...target, remove_from: ref, remove_to: ref, text: Type.String() }),
-		execute(_id, { host, timeout, ...change }, signal, _update, ctx) {
-			return changeRows(host, timeout, change, ctx?.sessionManager.getSessionId() ?? "", signal);
-		},
-	}));
-	pi.registerTool(defineTool({ ...common,
-		name: "remote_replace_match", label: "Remote Replace Match",
-		description: "Replace all literal matches within served rows. Embedded identifier matches require explicit opt-in.",
-		parameters: Type.Object({ ...target, replace_from: ref, replace_to: ref, match: Type.String({ minLength: 1 }),
-			replacement: Type.String(), allowEmbeddedMatch: Type.Optional(Type.Boolean()) }),
-		execute(_id, { host, timeout, ...change }, signal, _update, ctx) {
-			return changeRows(host, timeout, change, ctx?.sessionManager.getSessionId() ?? "", signal);
-		},
-	}));
-	pi.registerTool(defineTool({ ...common,
-		name: "remote_insert", label: "Remote Insert",
-		description: "Insert lines immediately before or after a served anchor, keeping its original row.",
-		parameters: Type.Object({ ...target, anchor: ref, direction: Type.Unsafe<"before" | "after">({ type: "string", enum: ["before", "after"] }), text: Type.String({ minLength: 1 }) }),
+		parameters: Type.Object({ host: hostSchema, timeout: timeoutSchema, remove_from: ref, remove_to: ref, text: Type.String() }),
 		execute(_id, { host, timeout, ...change }, signal, _update, ctx) {
 			return changeRows(host, timeout, change, ctx?.sessionManager.getSessionId() ?? "", signal);
 		},

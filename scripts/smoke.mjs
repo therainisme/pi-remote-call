@@ -28,7 +28,7 @@ try {
 			assert.equal(JSON.parse(readFileSync(join(pkg, "package.json"))).version, process.env.EXPECTED_VERSION);
 		}
 		const { tools, commands } = extensions[0];
-		assert.deepEqual([...tools.keys()].sort(), ["remote_bash", "remote_edit", "remote_hosts", "remote_insert", "remote_read", "remote_read_many", "remote_replace", "remote_replace_match", "remote_write"]);
+		assert.deepEqual([...tools.keys()].sort(), ["remote_bash", "remote_edit", "remote_hosts", "remote_read", "remote_replace", "remote_write"]);
 		assert.ok(commands.has("remote-call"));
 		const result = await tools.get("remote_hosts").definition.execute("smoke", { action: "list" });
 		assert.deepEqual(result.details.hosts, [{ host: "smoke", connected: false }]);`],
