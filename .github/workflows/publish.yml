@@ -12,59 +12,61 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  ci:
     if: github.event.created && !github.event.deleted
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      # Update this UTC timestamp when rotating the repository secret.
-      TOKEN_CONFIGURED_AT: '2026-12-13T02:29:46Z'
-      TOKEN_LIFETIME_DAYS: '90'
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
-      - name: Verify package identity and release tag
+      - name: Require main history and matching package version
         run: |
+          git merge-base --is-ancestor HEAD origin/main
           node <<'NODE'
           const { name, version } = require('./package.json');
+          const lock = require('./package-lock.json');
           if (name !== 'pi-remote-call' || 'v' + version !== process.env.GITHUB_REF_NAME ||
-              version !== require('./package-lock.json').version) {
-            throw new Error('Release tag must match pi-remote-call package.json and lockfile versions');
+              version !== lock.version || version !== lock.packages[''].version) {
+            throw new Error('Release tag must match pi-remote-call package and lockfile versions');
           }
           NODE
-      - run: npm ci
-      - run: npm run check
-      - run: npm run smoke
-      - run: npm pack --ignore-scripts
-      - name: Publish tested version
-        id: publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish with npm Trusted Publishing (OIDC)
+        id: npm
         run: |
-          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
-            echo '::error::Missing repository Actions secret NPM_TOKEN.'
-            exit 1
+          version="${GITHUB_REF_NAME#v}"
+          npm pack --ignore-scripts
+          if npm view "pi-remote-call@$version" version --prefer-online | grep -Fxq "$version"; then
+            echo 'Already published; require identical bytes before releasing.'
+          else
+            npm publish "pi-remote-call-$version.tgz" --ignore-scripts --access public --provenance --registry=https://registry.npmjs.org
           fi
-          npm publish "pi-remote-call-${GITHUB_REF_NAME#v}.tgz" --ignore-scripts --access public --registry=https://registry.npmjs.org
-      - name: Report failure without exposing credentials
-        if: failure()
+      - name: Report publishing failure
+        if: failure() && steps.npm.outcome == 'failure'
+        run: echo '::error::Check npm Trusted Publisher (therainisme/pi-remote-call, publish.yml), tag version and npm availability. No stored token is used.'
+      - name: Verify registry integrity, installation and Pi tool loading
+        run: npm run verify-release
+
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub release once
         env:
-          PUBLISH_RESULT: ${{ steps.publish.outcome }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if [[ "$PUBLISH_RESULT" != failure ]]; then
-            echo '::error::Release checks failed before npm publish. See the first failing step.'
-            exit 0
-          fi
-          started=$(date -u -d "$TOKEN_CONFIGURED_AT" +%s)
-          expires=$((started + TOKEN_LIFETIME_DAYS * 86400))
-          expiry=$(date -u -d "@$expires" +%FT%TZ)
-          echo "::error::npm publish failed. NPM_TOKEN configured $TOKEN_CONFIGURED_AT; estimated expiry $expiry ($TOKEN_LIFETIME_DAYS days). npm controls actual expiry."
-          if (( $(date -u +%s) >= expires )); then
-            echo '::warning::Estimated lifetime reached. Rotate NPM_TOKEN and update TOKEN_CONFIGURED_AT.'
-          fi
-          echo 'Check the npm error above, token validity, package write scope, publishing 2FA policy and whether this version already exists.'
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

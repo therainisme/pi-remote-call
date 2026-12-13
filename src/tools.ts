@@ -4,6 +4,7 @@ import {
 	defineTool,
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
+import { AnchorStore, applyPatch, readAnchors, type Change } from "./anchors.ts";
 import { fileDeadline, validateNumber } from "./deadline.ts";
 import { Type } from "typebox";
 import { editRemoteFile, remoteReadOperations, writeRemoteFile } from "./file-tools.ts";
@@ -18,14 +19,15 @@ const namespace = {
 	aliases: ["remote_call"],
 	description: "Shell and file tools on configured SSH hosts; no remote Pi or agent is installed.",
 	instructions:
-		"remote_bash, remote_read, remote_write, and remote_edit require host. remote_hosts requires host only when action=diagnose. host must exactly match an entry in the configured hosts[] SSH alias allowlist. cwd defaults to the remote user's home directory.",
+		"All tools except remote_hosts require host. Use remote_read with anchors:true before remote_replace. remote_hosts requires host only when action=diagnose. host must exactly match an entry in the configured hosts[] SSH alias allowlist. cwd defaults to the remote user's home directory.",
 };
 
 function textResult(text: string, details: unknown) {
 	return { content: [{ type: "text" as const, text }], details };
 }
 
-export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): void {
+export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager) {
+	const anchors = new AnchorStore();
 	const hostSchema = Type.Unsafe<string>({ type: "string", enum: manager.config.hosts, description: "SSH alias from the configured hosts[] allowlist" });
 	const timeoutSchema = Type.Optional(Type.Integer({ minimum: 1, maximum: 86400, description: "Timeout in seconds; files default to 120" }));
 	const cwdSchema = Type.Optional(Type.String({ description: "Remote working directory; defaults to ~" }));
@@ -121,6 +123,8 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 			path: Type.String({ description: "Remote absolute path, ~/path, or path relative to cwd" }),
 			cwd: cwdSchema,
 			timeout: timeoutSchema,
+			anchors: Type.Optional(Type.Boolean({ description: "Return editable five-letter anchors for complete text rows (max 8 MiB file)" })),
+			tail: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Read last N lines using reverse seeks (Python text only)" })),
 			fast: Type.Optional(Type.Boolean({ description: "Stop after one page instead of counting all lines (Python text only)" })),
 			offset: Type.Optional(Type.Integer({ minimum: 1, maximum: 2147483647, description: "1-based starting line" })),
 			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2147483647, description: "Maximum lines to read" })),
@@ -128,16 +132,26 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 		outputSchema: readOutputSchema,
 		namespace,
 		annotations: { readOnlyHint: true, openWorldHint: true },
-		async execute(id, { host, path, cwd, offset, limit, timeout, fast }, signal, onUpdate) {
+		async execute(id, { host, path, cwd, offset, limit, timeout, fast, anchors: anchored, tail }, signal, onUpdate, ctx) {
 			validateNumber("offset", offset);
 			validateNumber("limit", limit);
+			validateNumber("tail", tail);
+			if (tail && (tail > 2000 || offset || limit || fast || anchored)) throw new Error("tail accepts 1–2000 lines and cannot be combined with other read modes");
+			if (anchored && fast) throw new Error("anchors requires a full revision hash; omit fast");
 			return fileDeadline(host, "read", timeout, signal, (signal) =>
 				manager.use(host, signal, async connection => {
 					const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
-					if (connection.facts.fileMode === "python" && !detectImageMimeType(absolutePath) && supportsPythonReadRange(offset, limit)) {
-						return pythonReadFile(connection, absolutePath, offset, limit, signal, fast);
+					if (anchored) {
+						if (detectImageMimeType(absolutePath)) throw new Error("Anchors require text");
+						const page = await readAnchors(connection, absolutePath, offset ?? 1, Math.min(limit ?? 2000, 2000), signal);
+						signal.throwIfAborted();
+						const output = anchors.serve(ctx?.sessionManager.getSessionId() ?? "", host, absolutePath, offset ?? 1, page);
+						return { content: [{ type: "text" as const, text: output }], structuredContent: output, details: undefined };
 					}
-					if (fast) throw new Error("fast requires Python text mode");
+					if (connection.facts.fileMode === "python" && !detectImageMimeType(absolutePath) && supportsPythonReadRange(offset, limit)) {
+						return pythonReadFile(connection, absolutePath, offset, limit, signal, fast, tail);
+					}
+					if (fast || tail) throw new Error("fast and tail require Python text mode");
 					const tool = createReadTool("/", { operations: remoteReadOperations(connection.readOperations()) });
 					return tool.execute(id, { path: absolutePath, offset, limit }, signal, onUpdate);
 				}));
@@ -160,12 +174,11 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 		namespace,
 		annotations: { destructiveHint: true, openWorldHint: true },
 		async execute(id, { host, path, content, cwd, timeout }, signal, onUpdate) {
-			return fileDeadline(host, "write", timeout, signal, (signal, mutating) =>
+			return fileDeadline(host, "write", timeout, signal, (signal) =>
 				manager.use(host, signal, async connection => {
 					const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
 					return connection.mutate(absolutePath, "write", signal, async () => {
 						signal.throwIfAborted();
-						mutating();
 						if (connection.facts.fileMode === "python") {
 							return pythonWriteFile(connection, absolutePath, content, signal, path);
 						}
@@ -197,12 +210,11 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 		namespace,
 		annotations: { destructiveHint: true, openWorldHint: true },
 		async execute(id, { host, path, cwd, edits, timeout }, signal, onUpdate) {
-			return fileDeadline(host, "edit", timeout, signal, (signal, mutating) =>
+			return fileDeadline(host, "edit", timeout, signal, (signal) =>
 				manager.use(host, signal, async connection => {
 					const absolutePath = resolveRemotePath(connection.facts.home, path, cwd ?? "~");
 					return connection.mutate(absolutePath, "edit", signal, async () => {
 						signal.throwIfAborted();
-						mutating();
 						if (connection.facts.fileMode === "python") {
 							return pythonEditFile(connection, absolutePath, edits, signal, path);
 						}
@@ -211,4 +223,40 @@ export function registerRemoteTools(pi: ExtensionAPI, manager: HostManager): voi
 				}));
 		},
 	}));
+
+	async function changeRows(host: string, timeout: number | undefined, change: Change, session: string, parent?: AbortSignal) {
+		return fileDeadline(host, "edit", timeout, parent, async signal => {
+			const { path, patch, offset, commit } = await anchors.plan(session, host, change, signal);
+			return manager.use(host, signal, connection => connection.mutate(path, "edit", signal, async () => {
+				let hash: string;
+				try {
+					hash = await applyPatch(connection, path, patch, signal);
+				} catch (error) {
+					if (error instanceof Error && error.message.includes("[E_STALE_ANCHOR]")) {
+						let line = offset;
+						let page = await readAnchors(connection, path, line, 10, signal).catch(() => undefined);
+						if (!page && line > 1 && !signal.aborted) {
+							line = 1;
+							page = await readAnchors(connection, path, line, 10, signal).catch(() => undefined);
+						}
+						if (page) error.message += "\n" + anchors.serve(session, host, path, line, page);
+					}
+					throw error;
+				}
+				commit(hash);
+				return textResult("Updated " + path + ". Re-read changed rows with anchors:true.", { path });
+			}));
+		});
+	}
+	const ref = Type.String({ pattern: "^[a-z]{5}$", description: "Anchor from remote_read on this host" });
+	pi.registerTool(defineTool({
+		name: "remote_replace", label: "Remote Replace", namespace,
+		annotations: { destructiveHint: true, openWorldHint: true },
+		description: "Replace an inclusive served anchor range. Empty text deletes it. Re-read changed rows.",
+		parameters: Type.Object({ host: hostSchema, timeout: timeoutSchema, remove_from: ref, remove_to: ref, text: Type.String() }),
+		execute(_id, { host, timeout, ...change }, signal, _update, ctx) {
+			return changeRows(host, timeout, change, ctx?.sessionManager.getSessionId() ?? "", signal);
+		},
+	}));
+	return () => anchors.clear();
 }

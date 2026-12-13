@@ -124,7 +124,10 @@ async function connectWithAttempt(
 			},
 		};
 		if (sock) options.sock = sock;
-		if (hostKeyAlgorithms) options.algorithms = { serverHostKey: hostKeyAlgorithms };
+		options.algorithms = {
+			...(hostKeyAlgorithms ? { serverHostKey: hostKeyAlgorithms } : {}),
+			...(config.compression ? { compress: ["zlib@openssh.com", "none"] } : {}),
+		};
 		if (attempt.kind === "agent") options.agent = attempt.agent;
 		else options.privateKey = attempt.privateKey;
 		const onError = (error: Error) => {
@@ -380,10 +383,12 @@ export class SshConnection {
 	}
 
 	private async writeSftpFile(path: string, content: string, operation: "write" | "edit", signal?: AbortSignal, snapshot?: Snapshot): Promise<void> {
+		let renaming = false;
 		try {
-			await sftpWriteFileAtomic(this.sftp, path, content, false, snapshot, signal);
+			await sftpWriteFileAtomic(this.sftp, path, content, false, snapshot, signal, () => { renaming = true; });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
+			if (!renaming) throw error;
 			if (this.closed || /No response from server|Connection lost|write EPIPE|ECONNRESET|Channel closed/i.test(message)) {
 				throw unknownRemoteFileOutcome(this.facts.alias, operation, error);
 			}

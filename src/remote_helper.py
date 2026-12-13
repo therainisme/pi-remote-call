@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager
 import difflib
+import time
 import hashlib
 import json
 import os
@@ -172,7 +173,83 @@ def utf8_prefix(text, byte_limit):
     return text.encode("utf-8")[:byte_limit].decode("utf-8", "replace")
 
 
+def anchor_page(request):
+    with open(request["path"], "rb") as source:
+        data = source.read(MAX_EDIT_BYTES + 1)
+    if len(data) > MAX_EDIT_BYTES:
+        raise HelperError("E_REMOTE_SIZE", "Edit input exceeds 8 MiB")
+    if b"\0" in data:
+        raise HelperError("E_REMOTE_ENCODING", "Expected UTF-8 text")
+    try:
+        data.decode("utf8")
+    except UnicodeDecodeError:
+        raise HelperError("E_REMOTE_ENCODING", "Expected UTF-8 text")
+    start = 3 if data.startswith(b"\xef\xbb\xbf") else 0
+    offset = request.get("offset", 1)
+    for _ in range(offset - 1):
+        start = data.find(b"\n", start) + 1
+        if start == 0 or start >= len(data):
+            raise HelperError("E_REMOTE_HELPER", "Offset beyond EOF")
+    end = start
+    for _ in range(min(MAX_LINES, request.get("limit", MAX_LINES))):
+        if end == len(data):
+            break
+        lf = data.find(b"\n", end)
+        after = len(data) if lf < 0 else lf + 1
+        if after - start > 32768:
+            break
+        end = after
+    if end == start and start < len(data):
+        raise HelperError("E_REMOTE_SIZE", "Line exceeds 32 KiB anchor limit")
+    previous = "" if offset == 1 else ("\r\n" if data[start-2:start] == b"\r\n" else "\n")
+    return {"hash": hashlib.sha256(data).hexdigest(), "start": start,
+            "raw": data[start:end].decode("utf8"), "previousEnding": previous, "more": end < len(data)}
+
+
+def seek_tail(source, count):
+    # Read at most 64 KiB backwards at a time. A terminal LF is not a new row.
+    end = source.seek(0, os.SEEK_END)
+    if not end:
+        return
+    source.seek(end - 1)
+    if source.read(1) == b"\n":
+        end -= 1
+    while end:
+        start = max(0, end - 65536)
+        source.seek(start)
+        block = source.read(end - start)
+        cursor = len(block)
+        while count:
+            cursor = block.rfind(b"\n", 0, cursor)
+            if cursor < 0:
+                break
+            count -= 1
+        if not count:
+            source.seek(start + cursor + 1)
+            return
+        end = start
+    source.seek(0)
+
+
+def bounded_lines(source):
+    while True:
+        chunk = source.readline(MAX_BYTES + 1)
+        if not chunk:
+            return
+        prefix = chunk
+        length = len(chunk)
+        while len(chunk) == MAX_BYTES + 1 and not chunk.endswith(b"\n"):
+            chunk = source.readline(MAX_BYTES + 1)
+            length += len(chunk)
+        newline = chunk.endswith(b"\n")
+        if prefix.endswith(b"\n"):
+            prefix = prefix[:-1]
+        yield prefix, length - int(newline), newline
+
+
 def read_operation(request):
+    if request.get("anchors"):
+        return anchor_page(request)
     path = request["path"]
     offset = request.get("offset")
     limit = request.get("limit")
@@ -192,7 +269,7 @@ def read_operation(request):
     actual_lines = 0
     last_had_newline = False
 
-    def consider(line_number, text):
+    def consider(line_number, text, raw_bytes=0):
         nonlocal selected_lines, selected_bytes, first_line_bytes, last_line_empty
         nonlocal stored_bytes, storing
         index = line_number - 1
@@ -201,7 +278,7 @@ def read_operation(request):
 
         selected_lines += 1
         encoded = text.encode("utf-8")
-        line_bytes = len(encoded)
+        line_bytes = max(raw_bytes, len(encoded))
         if selected_lines > 1:
             selected_bytes += 1
         selected_bytes += line_bytes
@@ -234,13 +311,12 @@ def read_operation(request):
         storing = False
 
     with open(path, "rb") as source:
-        for raw in source:
+        if request.get("tail"):
+            seek_tail(source, request["tail"])
+        for raw, raw_bytes, last_had_newline in bounded_lines(source):
             actual_lines += 1
-            last_had_newline = raw.endswith(b"\n")
-            if last_had_newline:
-                raw = raw[:-1]
             if actual_lines > start and (end is None or actual_lines <= end):
-                consider(actual_lines, raw.decode("utf-8", "replace"))
+                consider(actual_lines, raw.decode("utf-8", "replace"), raw_bytes)
             # A newline implies another logical line (possibly empty at EOF).
             if fast and (actual_lines >= end or not storing):
                 break
@@ -377,23 +453,60 @@ def atomic_write(path, data, expected_hash=None, expected_stat=None):
                 pass
 
 
+def acquire_lock(lock):
+    # The kernel releases flock on death. Only recover marked Python locks;
+    # never steal an SFTP writer's, an older client's or an unknown lock.
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    marker = b"pi-remote-call:flock:1"
+    try:
+        fd = os.open(lock, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        fresh = True
+    except FileExistsError:
+        if os.name != "posix" or not stat.S_ISREG(os.lstat(lock).st_mode):
+            raise HelperError("E_REMOTE_FILE_CHANGED", "Concurrent write or stale lock: " + lock)
+        fd = os.open(lock, flags | os.O_NONBLOCK)
+        fresh = False
+    try:
+        if os.name == "posix":
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise HelperError("E_REMOTE_FILE_CHANGED", "Concurrent write: " + lock)
+            info = os.fstat(fd)
+            if not os.path.samestat(info, os.lstat(lock)):
+                raise HelperError("E_REMOTE_FILE_CHANGED", "Lock changed during acquisition: " + lock)
+            if not fresh and (info.st_nlink != 1 or info.st_uid != os.geteuid() or
+                              os.read(fd, 128) != marker):
+                raise HelperError("E_REMOTE_FILE_CHANGED", "Concurrent write or unknown lock: " + lock)
+            if fresh:
+                os.write(fd, marker)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 @contextmanager
 def mutation_lock(path):
     # Match the SFTP guard, including when two aliases share the same directory.
     digest = hashlib.sha256(os.fsencode(os.path.basename(path))).hexdigest()
     lock = os.path.join(os.path.dirname(path), ".pi-remote-call-" + digest + ".lock")
+    descriptor = acquire_lock(lock)
     try:
-        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        raise HelperError("E_REMOTE_FILE_CHANGED", "Concurrent write or stale lock: " + lock)
-    try:
-        os.close(descriptor)
         yield
     finally:
         try:
-            os.unlink(lock)
+            if os.name != "posix":
+                os.close(descriptor)
+                descriptor = None
+            if descriptor is None or os.path.samestat(os.fstat(descriptor), os.lstat(lock)):
+                os.unlink(lock)
         except OSError:
-            pass  # Do not mask a confirmed replacement.
+            pass
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
 
 
 def write_operation(request):
@@ -416,6 +529,19 @@ def edit_operation(request):
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise HelperError("E_REMOTE_ENCODING", "Cannot edit non-UTF-8 file: " + path)
+    if "patch" in request:
+        patch = request["patch"]
+        if original_hash != patch["hash"]:
+            raise HelperError("E_REMOTE_FILE_CHANGED", "[E_STALE_ANCHOR] File changed. Retry remote_read with anchors:true.")
+        start, end = patch["start"], patch["end"]
+        if not 0 <= start <= end <= len(raw) or b"\0" in raw:
+            raise HelperError("E_EDIT", "Invalid anchor span or binary file")
+        updated = raw[:start] + patch["replacement"].encode("utf8") + raw[end:]
+        if updated == raw or len(updated) > MAX_EDIT_BYTES:
+            raise HelperError("E_EDIT", "No changes or edit exceeds 8 MiB")
+        updated.decode("utf8")
+        atomic_write(path, updated, original_hash, original_stat)
+        return {"hash": hashlib.sha256(updated).hexdigest()}
     bom = "\ufeff" if text.startswith("\ufeff") else ""
     original = text[1:] if bom else text
     display_path = request.get("displayPath", request["path"])
@@ -442,10 +568,39 @@ def handle(request):
     raise HelperError("E_REMOTE_HELPER", "Unknown helper operation: %s" % operation)
 
 
+def clean_cache(script):
+    # Bounded, best-effort maintenance. Never follow links or touch unrelated files.
+    pattern = re.compile(r"helper-v[0-9]+-([a-f0-9]{64})\.py")
+    directory, active = os.path.split(script)
+    if not pattern.fullmatch(active) or os.path.basename(directory) != "pi-remote-call":
+        return
+    cutoff = time.time() - 30 * 86400
+    try:
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 128:
+                    break
+                match = pattern.fullmatch(entry.name)
+                if not match or entry.name == active:
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                        and info.st_mtime < cutoff and info.st_size < 1024 * 1024
+                        and hash_file(entry.path) == match.group(1)):
+                    os.unlink(entry.path)
+    except OSError:
+        pass
+
+
 def main():
     try:
-        with open(sys.argv[1], "r", encoding="utf-8") as request_file:
-            request = json.load(request_file)
+        if sys.argv[1] == "-":
+            request = json.loads(sys.stdin.buffer.readline())
+        else:
+            with open(sys.argv[1], "r", encoding="utf-8") as request_file:
+                request = json.load(request_file)
+        if request.pop("cleanCache", False):
+            clean_cache(sys.argv[0])
         result = handle(request)
         response = {"ok": True, "result": result}
         status = 0

@@ -19,6 +19,13 @@ export function validateNumber(name: string, value?: number) {
 	}
 }
 
+// The deadline spans connection, preparation and commit. Only the transport
+// knows when the user's target can actually change.
+const phases = new WeakMap<AbortSignal, () => void>();
+export function markDispatched(signal?: AbortSignal) {
+	if (signal) phases.get(signal)?.();
+}
+
 export async function fileDeadline<T>(host: string, operation: "read" | "edit" | "write", seconds: number | undefined,
 	parent: AbortSignal | undefined, run: (signal: AbortSignal, mutating: () => void) => Promise<T>): Promise<T> {
 	validateNumber("timeout", seconds);
@@ -29,11 +36,14 @@ export async function fileDeadline<T>(host: string, operation: "read" | "edit" |
 	let started = false;
 	const timer = setTimeout(() => controller.abort(new RemoteCallError("E_TIMEOUT", "File operation timed out after " + timeout + "s")), timeout * 1000);
 	try {
-		return await waitFor(run(signal, () => { started = true; }), signal);
+		const mark = () => { started = true; };
+		phases.set(signal, mark);
+		return await waitFor(run(signal, mark), signal);
 	} catch (error) {
 		if (started && operation !== "read" && signal.aborted) throw unknownRemoteFileOutcome(host, operation, error);
 		throw error;
 	} finally {
+		phases.delete(signal);
 		clearTimeout(timer);
 	}
 }

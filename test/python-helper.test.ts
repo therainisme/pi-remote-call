@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, lstatSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { utimesSync, mkdirSync, existsSync, chmodSync, lstatSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createReadTool, DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import { generateEditDetails } from "../src/file-tools.ts";
+import { AnchorStore, localPage } from "../src/anchors.ts";
 import { formatPythonRead } from "../src/python-files.ts";
 
 function findPython(): string | undefined {
@@ -208,5 +209,77 @@ test("a competing writer's lock is never stolen or removed", pythonOptions, () =
 		assert.equal(error.code, "E_REMOTE_FILE_CHANGED");
 		assert.equal(readFileSync(lock, "utf8"), "held");
 		assert.equal(readFileSync(path, "utf8"), "original");
+	});
+});
+
+test("reverse tail handles final LF, a huge preceding line, and no trailing LF", pythonOptions, () => {
+	withTempDir(dir => {
+		const path = join(dir, "log");
+		for (const ending of ["", "\n"]) {
+			writeFileSync(path, "a".repeat(5_000_000) + "\nsecond\nthird" + ending);
+			const { result } = invoke({ operation: "read", path, tail: 2 }).envelope;
+			assert.equal(result.content, "second\nthird" + ending);
+			const head = invoke({ operation: "read", path, limit: 1 }).envelope.result;
+			assert.equal(head.firstLineBytes, 5_000_000);
+			assert.equal(head.content, "");
+		}
+	});
+});
+
+test("stdin read accepts a single framed request", pythonOptions, () => {
+	withTempDir(dir => {
+		const path = join(dir, "file");
+		writeFileSync(path, "abc\ndef");
+		const input = JSON.stringify({ operation: "read", path, limit: 1 }) + "\n";
+		const out = spawnSync(python!, [helper, "-"], { input, encoding: "utf8" });
+		const { result } = JSON.parse(out.stdout);
+		assert.equal(result.content, "abc");
+	});
+});
+
+test("Python anchor pages equal TypeScript and patches reject stale revisions", pythonOptions, async () => {
+	await withTempDir(async dir => {
+		const path = join(dir, "file");
+		const bytes = Buffer.from("\ufeff字\r\nsame\r\nsame\r\nlast");
+		writeFileSync(path, bytes);
+		const store = new AnchorStore();
+		for (const offset of [1, 2, 3, 4]) {
+			const page = invoke({ operation: "read", anchors: true, path, offset, limit: 2 }).envelope.result;
+			assert.deepEqual(page, localPage(bytes, offset, 2));
+		}
+		const id = store.serve("s", "host", path, 3, localPage(bytes, 3, 1)).slice(0, 5);
+		const { patch } = await store.plan("s", "host", { remove_from: id, remove_to: id, text: "新" });
+		assert.equal(invoke({ operation: "edit", path, patch }).status, 0);
+		assert.equal(readFileSync(path, "utf8"), "\ufeff字\r\nsame\r\n新\r\nlast");
+		assert.equal(invoke({ operation: "edit", path, patch }).envelope.error.code, "E_REMOTE_FILE_CHANGED");
+	});
+});
+
+test("Python recovers only abandoned marked advisory locks", { skip: !python || process.platform === "win32" }, () => {
+	withTempDir(dir => {
+		const path = join(dir, "file");
+		const lock = join(dir, ".pi-remote-call-" + createHash("sha256").update("file").digest("hex") + ".lock");
+		writeFileSync(lock, "pi-remote-call:flock:1");
+		assert.equal(invoke({ operation: "write", path, content: "new" }).status, 0);
+		assert.equal(readFileSync(path, "utf8"), "new");
+	});
+});
+
+test("cache cleanup skips the running helper and unrelated or corrupted entries", { skip: !python || process.platform === "win32" }, () => {
+	withTempDir(dir => {
+		const cache = join(dir, "pi-remote-call");
+		mkdirSync(cache);
+		function fixture(content: string) {
+			const path = join(cache, "helper-v1-" + createHash("sha256").update(content).digest("hex") + ".py");
+			writeFileSync(path, content);
+			utimesSync(path, 1, 1);
+			return path;
+		}
+		const active = fixture(readFileSync(helper,"utf8")), old = fixture("old"), other = fixture("other");
+		writeFileSync(other, "mismatched");
+		utimesSync(other, 1, 1);
+		const out = spawnSync(python!, [active, "-"], { encoding: "utf8", input: JSON.stringify({ operation: "read", cleanCache: true, path: other }) });
+		assert.equal(out.status, 0, out.stderr);
+		assert(existsSync(active) && existsSync(other) && !existsSync(old));
 	});
 });

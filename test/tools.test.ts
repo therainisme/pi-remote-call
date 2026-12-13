@@ -6,7 +6,7 @@ import { registerRemoteTools } from "../src/tools.ts";
 import { RemoteCallError } from "../src/errors.ts";
 import type { ConnectionDiagnosticObserver } from "../src/diagnostics.ts";
 
-test("registerRemoteTools exposes five separate typed tools and a fixed host enum", () => {
+test("registerRemoteTools exposes six separate typed tools and a fixed host enum", () => {
 	const registered = new Map<string, any>();
 	const pi = { registerTool: (tool: any) => registered.set(tool.name, tool) } as unknown as ExtensionAPI;
 	const manager = {
@@ -14,7 +14,7 @@ test("registerRemoteTools exposes five separate typed tools and a fixed host enu
 		list: () => [{ host: "alpha", connected: false }, { host: "beta", connected: false }],
 	} as unknown as HostManager;
 	registerRemoteTools(pi, manager);
-	assert.deepEqual([...registered.keys()], ["remote_hosts", "remote_bash", "remote_read", "remote_write", "remote_edit"]);
+	assert.deepEqual([...registered.keys()], ["remote_hosts", "remote_bash", "remote_read", "remote_write", "remote_edit", "remote_replace"]);
 	for (const name of ["remote_bash", "remote_read", "remote_write", "remote_edit"]) {
 		assert.deepEqual(registered.get(name).parameters.properties.host.enum, ["alpha", "beta"]);
 		assert.equal(registered.get(name).parameters.properties.host.type, "string");
