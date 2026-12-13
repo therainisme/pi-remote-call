@@ -1,6 +1,6 @@
 {
   "name": "pi-remote-call",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Call shell and file tools on SSH hosts from one local Pi, with zero remote installation.",
   "license": "MIT",
   "repository": {
@@ -44,6 +44,7 @@
     "smoke": "node scripts/smoke.mjs",
     "verify-release": "node scripts/verify-release.mjs",
     "bench": "python3 scripts/bench.py",
+    "bench:ssh": "npm run build && node scripts/bench-ssh.mjs",
     "prepublishOnly": "npm run check && npm run smoke"
   },
   "dependencies": {
@@ -53,6 +54,7 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-tui": "*",
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
   },

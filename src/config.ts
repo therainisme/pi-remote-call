@@ -6,6 +6,8 @@ import { RemoteCallError } from "./errors.ts";
 export interface RemoteCallConfig {
 	version: 1;
 	hosts: string[];
+	idleTimeoutSeconds?: number;
+	maxConcurrentPerHost?: number;
 }
 
 export function defaultConfigPath(): string {
@@ -24,7 +26,7 @@ export function parseConfig(text: string): RemoteCallConfig {
 	}
 	const candidate = value as Record<string, unknown>;
 	for (const key of Object.keys(candidate)) {
-		if (key !== "version" && key !== "hosts") throw new RemoteCallError("E_CONFIG", `Unknown config field: ${key}. Only version and hosts[] are allowed.`);
+		if (!["version", "hosts", "idleTimeoutSeconds", "maxConcurrentPerHost"].includes(key)) throw new RemoteCallError("E_CONFIG", `Unknown config field: ${key}`);
 	}
 	if (candidate.version !== 1 || !Array.isArray(candidate.hosts)) {
 		throw new RemoteCallError("E_CONFIG", 'Config must be an object: {"version":1,"hosts":["ssh-alias"]}');
@@ -41,7 +43,16 @@ export function parseConfig(text: string): RemoteCallConfig {
 	if (new Set(hosts).size !== hosts.length) {
 		throw new RemoteCallError("E_CONFIG", "hosts[] contains a duplicate SSH alias");
 	}
-	return { version: 1, hosts };
+	const config: RemoteCallConfig = { version: 1, hosts };
+	for (const [key, max] of [["idleTimeoutSeconds", 86400], ["maxConcurrentPerHost", 64]] as const) {
+		const n = candidate[key];
+		if (n === undefined) continue;
+		if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > max) {
+			throw new RemoteCallError("E_CONFIG", key + " must be an integer from 1 to " + max);
+		}
+		config[key] = n;
+	}
+	return config;
 }
 
 export function loadConfig(path = defaultConfigPath()): RemoteCallConfig {

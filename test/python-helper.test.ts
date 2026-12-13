@@ -283,3 +283,38 @@ test("cache cleanup skips the running helper and unrelated or corrupted entries"
 		assert(existsSync(active) && existsSync(other) && !existsSync(old));
 	});
 });
+
+test("adaptive paging honors explicit false and keeps exact counts for small files", pythonOptions, () => {
+	withTempDir(dir => {
+		const path = join(dir, "page");
+		const read = (options: object) => invoke({ operation: "read", path, ...options }).envelope.result;
+		writeFileSync(path, "a\nb\n");
+		assert.equal(read({limit: 1}).partial, false);
+		writeFileSync(path, ("x".repeat(1023) + "\n").repeat(1200));
+		assert.equal(read({limit: 1}).partial, true);
+		assert.equal(read({limit: 1, fast: false}).totalFileLines, 1201);
+		assert.equal(read({}).partial, false);
+		writeFileSync(path, ("x".repeat(1023) + "\n").repeat(17000));
+		assert.equal(read({}).partial, true);
+		assert.equal(read({fast: false}).totalFileLines, 17001);
+		assert.equal(read({tail: 2}).partial, false);
+	});
+});
+
+test("Python rejects a malformed later span before committing any changes", pythonOptions, async () => {
+	await withTempDir(async dir => {
+		const path = join(dir, "atomic");
+		const initial = "\ufeffa\r\n猫\r\nc";
+		writeFileSync(path, initial);
+		const store = new AnchorStore();
+		const ids = store.serve("s", "h", path, 1, localPage(Buffer.from(initial), 1, 10)).split("\n").map(l => l.slice(0,5));
+		const plan = await store.plan("s", "h", [0,2].map(i => ({remove_from: ids[i], remove_to: ids[i], text: String(i)})));
+		const bad = structuredClone(plan.patch);
+		bad.spans[1].start = 0;
+		assert.notEqual(invoke({operation:"edit", path, patch:bad}).status, 0);
+		assert.equal(readFileSync(path, "utf8"), initial);
+		const { result } = invoke({operation:"edit", path, patch:plan.patch}).envelope;
+		assert.match(plan.commit(result.hash), /│0\n[a-z]{5}│2/);
+		assert.equal(readFileSync(path, "utf8"), "\ufeff0\r\n猫\r\n2");
+	});
+});

@@ -26,6 +26,21 @@ export function markDispatched(signal?: AbortSignal) {
 	if (signal) phases.get(signal)?.();
 }
 
+export async function commandDeadline<T>(seconds: number | undefined, parent: AbortSignal | undefined,
+	run: (signal: AbortSignal | undefined) => Promise<T>): Promise<T> {
+	validateNumber("timeout", seconds);
+	parent?.throwIfAborted();
+	if (seconds === undefined) return run(parent);
+	const controller = new AbortController();
+	const active = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
+	const timer = setTimeout(() => controller.abort(new RemoteCallError("E_TIMEOUT",
+		"Command exceeded " + seconds + "s total deadline. If dispatched, inspect the result before retrying.")), seconds * 1000);
+	try {
+		return await waitFor(run(active), active);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 export async function fileDeadline<T>(host: string, operation: "read" | "edit" | "write", seconds: number | undefined,
 	parent: AbortSignal | undefined, run: (signal: AbortSignal, mutating: () => void) => Promise<T>): Promise<T> {
 	validateNumber("timeout", seconds);

@@ -253,7 +253,10 @@ def read_operation(request):
     path = request["path"]
     offset = request.get("offset")
     limit = request.get("limit")
-    fast = request.get("fast", False)
+    fast = request.get("fast")
+    if fast is None and not request.get("tail"):
+        size = os.stat(path).st_size
+        fast = size > 16 * 1024 * 1024 or (size >= 1024 * 1024 and limit is not None)
     if fast:
         limit = min(limit or MAX_LINES, MAX_LINES)
     start = max(0, offset - 1) if offset is not None else 0
@@ -329,7 +332,7 @@ def read_operation(request):
     return {
         "content": "\n".join(stored_lines),
         "totalFileLines": total_file_lines,
-        "partial": fast and last_had_newline and (actual_lines >= end or not storing),
+        "partial": bool(fast) and last_had_newline and (actual_lines >= end or not storing),
         "selectedLines": selected_lines,
         "selectedBytes": selected_bytes,
         "firstLineBytes": first_line_bytes,
@@ -357,6 +360,8 @@ def stat_signature(value):
 def validate_existing_file(path, value):
     if not stat.S_ISREG(value.st_mode):
         raise HelperError("E_REMOTE_METADATA", "Refusing to replace a non-regular file: %s" % path)
+    if sys.platform == "darwin" and getattr(value, "st_flags", 0):
+        raise HelperError("E_REMOTE_METADATA", "Refusing to replace a file with BSD flags: %s" % path)
     if value.st_nlink > 1:
         raise HelperError(
             "E_REMOTE_METADATA",
@@ -381,6 +386,15 @@ def hash_file(path):
 
 
 def copy_xattrs(source, destination):
+    if sys.platform == "darwin":
+        # macOS Python may lack os.*xattr. Copy only ACLs and attributes,
+        # never data or stale timestamps, using the system copyfile(3).
+        import ctypes
+        copyfile = ctypes.CDLL(None, use_errno=True).copyfile
+        copyfile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32]
+        if copyfile(os.fsencode(source), os.fsencode(destination), None, (1 << 0) | (1 << 2)):
+            raise HelperError("E_REMOTE_METADATA", "Cannot copy macOS metadata: " + os.strerror(ctypes.get_errno()))
+        return
     if not hasattr(os, "listxattr"):
         return
     for name in os.listxattr(source):
@@ -533,10 +547,18 @@ def edit_operation(request):
         patch = request["patch"]
         if original_hash != patch["hash"]:
             raise HelperError("E_REMOTE_FILE_CHANGED", "[E_STALE_ANCHOR] File changed. Retry remote_read with anchors:true.")
-        start, end = patch["start"], patch["end"]
-        if not 0 <= start <= end <= len(raw) or b"\0" in raw:
-            raise HelperError("E_EDIT", "Invalid anchor span or binary file")
-        updated = raw[:start] + patch["replacement"].encode("utf8") + raw[end:]
+        chunks, cursor = [], 0
+        spans = patch["spans"]
+        if not 1 <= len(spans) <= 64 or b"\0" in raw:
+            raise HelperError("E_EDIT", "Invalid anchor count or binary file")
+        for span in spans:
+            start, end = span["start"], span["end"]
+            if not cursor <= start <= end <= len(raw) or "\0" in span["replacement"]:
+                raise HelperError("E_EDIT", "Invalid anchor span")
+            chunks.extend((raw[cursor:start], span["replacement"].encode("utf8")))
+            cursor = end
+        chunks.append(raw[cursor:])
+        updated = b"".join(chunks)
         if updated == raw or len(updated) > MAX_EDIT_BYTES:
             raise HelperError("E_EDIT", "No changes or edit exceeds 8 MiB")
         updated.decode("utf8")

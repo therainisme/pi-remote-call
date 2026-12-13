@@ -139,11 +139,11 @@ export async function pythonReadFile(
 	offset: number | undefined,
 	limit: number | undefined,
 	signal?: AbortSignal,
-	fast = false,
+	fast?: boolean,
 	tail?: number,
 ) {
 	throwIfAborted(signal);
-	const response = await executor.runPythonFileOperation({ operation: "read", path, offset, limit, ...(fast ? { fast } : {}), ...(tail ? { tail } : {}) }, signal);
+	const response = await executor.runPythonFileOperation({ operation: "read", path, offset, limit, ...(fast !== undefined ? { fast } : {}), ...(tail ? { tail } : {}) }, signal);
 	throwIfAborted(signal);
 	const result = formatPythonRead(path, offset, limit, readResult(response));
 	if (tail && result.details?.truncation?.truncated) {

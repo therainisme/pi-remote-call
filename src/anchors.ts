@@ -11,7 +11,8 @@ import type { SshConnection } from "./transport.ts";
 
 // Only complete, served lines are addressable. Offsets are UTF-8 bytes, not UTF-16 indices.
 export interface Page { hash: string; start: number; raw: string; more: boolean; previousEnding: string }
-export interface Patch { hash: string; start: number; end: number; replacement: string }
+interface Span { start: number; end: number; replacement: string }
+export interface Patch { hash: string; spans: Span[] }
 export type Change = { remove_from: string; remove_to: string; text: string };
 interface Row { id: string; line: number; start: number; value: string; ending: string; previousEnding: string }
 interface FileState { host: string; path: string; session: string; hash: string; rows: Map<number, Row> }
@@ -104,8 +105,7 @@ export class AnchorStore {
 		return rows.join("\n") + (page.more ? "\n\n[Continue with anchors:true, offset=" + (offset + rows.length) + "]" : "");
 	}
 
-	async plan(session: string, host: string, change: Change, signal?: AbortSignal) {
-		await initHasher();
+	private range(session: string, host: string, change: Change, signal?: AbortSignal) {
 		const { remove_from: from, remove_to: to } = change;
 		const a = this.owners.get(from), b = this.owners.get(to);
 		if (!a || !b || a.file !== b.file || a.file.session !== session || a.file.host !== host || a.row.line > b.row.line) throw stale();
@@ -120,47 +120,109 @@ export class AnchorStore {
 		const served = new Map(rows.map(r => [r.id, lineChecksum(r.value)]));
 		const first = a.row, last = b.row;
 		const newline = first.ending || first.previousEnding || "\n";
-		let start = first.start;
+		const start = first.start;
 		const end = last.start + Buffer.byteLength(last.value + last.ending);
 		const input = resEdit({ remove_from: from, remove_to: to, text: change.text });
 		const { resolved } = planEdit(lines.join("\n"), input, ids, { baseFileLines: lines, servedHashes: served, signal });
 		const parts = resolved.content_lines;
-		if (!parts.length && !last.ending) start -= first.previousEnding.length;
 		const replacement = parts.map((v, i) => v + (i < parts.length - 1 ? rows[i]?.ending || newline :
 			last.ending || (/[\r\n]$/.test(change.text) ? newline : ""))).join("");
 		if (replacement.includes("\0") || Buffer.byteLength(replacement) > MAX_EDIT_BYTES) throw new Error("Invalid replacement");
-		if (start === first.start && end > start && replacement === rows.map(r => r.value + r.ending).join("")) throw new Error("No changes");
-		const patch = { hash: file.hash, start, end, replacement };
+		if (replacement === rows.map(r => r.value + r.ending).join("")) throw new Error("No changes");
+		return { file, first, last, start, end, replacement };
+	}
+
+	async plan(session: string, host: string, change: Change | Change[], signal?: AbortSignal) {
+		await initHasher();
+		const edits = Array.isArray(change) ? change : [change];
+		if (!edits.length || edits.length > 64) throw new Error("Expected 1–64 anchor ranges");
+		let total = 0;
+		const ranges = edits.map(edit => {
+			const range = this.range(session, host, edit, signal);
+			total += Buffer.byteLength(range.replacement);
+			if (total > MAX_EDIT_BYTES) throw new Error("Replacement exceeds 8 MiB");
+			return range;
+		}).sort((a, b) => a.start - b.start);
+		const { file, first } = ranges[0];
+		// Coalesce adjacent ranges before deciding which terminator belongs to
+		// a deleted final line. All coordinates are in the original revision.
+		const groups: typeof ranges = [];
+		for (const range of ranges) {
+			if (range.file !== file) throw stale();
+			const prev = groups.at(-1);
+			if (prev && prev.last.line >= range.first.line) throw new Error("Overlapping anchor ranges");
+			if (prev && prev.end === range.start) {
+				prev.end = range.end;
+				prev.last = range.last;
+				prev.replacement += range.replacement;
+			} else groups.push(range);
+		}
+		const tail = groups.at(-1)!;
+		if (!tail.last.ending && !ranges.at(-1)!.replacement) {
+			if (tail.replacement) tail.replacement = tail.replacement.replace(/\r?\n$/, "");
+			else tail.start -= tail.first.previousEnding.length;
+		}
+		const patch: Patch = { hash: file.hash, spans: groups.map(({ start, end, replacement }) => ({ start, end, replacement })) };
 		const key = JSON.stringify([session, host, file.path]);
 		const commit = (hash: string) => {
-			// Only carry anchors across our own confirmed write. Concurrent reads or
-			// external edits must never be rebased using stale byte coordinates.
-			if (this.files.get(key) !== file || file.hash !== patch.hash) return;
-			const size = Buffer.byteLength(replacement);
-			const shift = size - (end - start);
-			const lineShift = (replacement.match(/\n/g)?.length ?? 0) -
-				rows.filter(r => r.ending).length - Number(start < first.start);
+			if (this.files.get(key) !== file || file.hash !== patch.hash) return "";
+			const originals = [...file.rows.values()].sort((a,b) => a.line - b.line);
 			const kept = new Map<number, Row>();
-			for (const row of file.rows.values()) {
-				const rowEnd = row.start + Buffer.byteLength(row.value + row.ending);
-				// A deletion at EOF can consume the preceding row's terminator.
-				if ((row.line >= first.line && row.line <= last.line) ||
-					(row.start < start && rowEnd > start) || (!row.ending && rowEnd === start)) {
-					this.owners.delete(row.id);
-					this.bytes -= Buffer.byteLength(row.value);
-					continue;
-				}
-				if (row.start >= end) {
-					row.start += shift;
-					row.line += lineShift;
-					if (row.start === start + size) {
-						row.previousEnding = replacement ? (replacement.endsWith("\r\n") ? "\r\n" : "\n") : first.previousEnding;
+			let byteShift = 0, lineShift = 0, index = 0;
+			const preview: Row[] = [];
+			let limited = false;
+			let budget = 4096;
+			for (const { start, end, first, last, replacement } of groups) {
+				while (index < originals.length && originals[index].line <= last.line) {
+					const row = originals[index++];
+					if (row.line >= first.line || row.start + Buffer.byteLength(row.value + row.ending) > start) {
+						this.owners.delete(row.id);
+						this.bytes -= Buffer.byteLength(row.value);
+					} else {
+						row.start += byteShift;
+						row.line += lineShift;
+						kept.set(row.line, row);
 					}
 				}
+				const previous = kept.get(first.line + lineShift - 1)?.ending ?? first.previousEnding;
+				const size = Buffer.byteLength(replacement);
+				let cursor = start + byteShift, line = first.line + lineShift, previousEnding = previous;
+				// Never issue a reference for a partial line, or let preview limits
+				// turn a confirmed remote write into an apparent failure.
+				for (const match of replacement.matchAll(/[^\n]*\n|[^\n]+$/g)) {
+					const raw = match[0];
+					budget -= Buffer.byteLength(raw) + 10;
+					if (budget < 0 || preview.length >= 24 || this.issued >= ANCHOR_COUNT) {
+						limited = true;
+						break;
+					}
+					const ending = raw.endsWith("\r\n") ? "\r\n" : raw.endsWith("\n") ? "\n" : "";
+					const value = raw.slice(0, raw.length - ending.length);
+					const row = { id: this.mint(), line: line++, start: cursor, value, ending, previousEnding };
+					preview.push(row);
+					kept.set(row.line, row);
+					this.owners.set(row.id, { file, row });
+					this.bytes += Buffer.byteLength(value);
+					cursor += Buffer.byteLength(raw);
+					previousEnding = ending;
+				}
+				const next = originals[index];
+				if (next?.start === end) next.previousEnding = replacement ? (replacement.endsWith("\r\n") ? "\r\n" : "\n") : previous;
+				byteShift += size - (end - start);
+				lineShift += (replacement.match(/\n/g)?.length ?? 0) - (last.line - first.line + Number(!!last.ending)) - Number(start < first.start);
+			}
+			for (const row of originals.slice(index)) {
+				row.start += byteShift;
+				row.line += lineShift;
 				kept.set(row.line, row);
 			}
 			file.hash = hash;
 			file.rows = kept;
+			while (this.owners.size > MAX_ROWS || this.bytes > MAX_CACHE_BYTES) this.drop(this.files.keys().next().value!);
+			if (!this.files.has(key)) return "";
+			const output = preview.map(r => fmtRow(r.id, r.value));
+			if (limited) output.push("[Preview limited; re-read with anchors:true for more.]");
+			return output.join("\n");
 		};
 		return { path: file.path, patch, offset: first.line, commit };
 	}
@@ -183,7 +245,15 @@ export async function applyPatch(conn: SshConnection, path: string, patch: Patch
 	const bytes = await ops.readFile(path);
 	checkBytes(bytes);
 	if (digest(bytes) !== patch.hash) throw stale();
-	const updated = Buffer.concat([bytes.subarray(0, patch.start), Buffer.from(patch.replacement), bytes.subarray(patch.end)]);
+	const chunks: Buffer[] = [];
+	let cursor = 0;
+	for (const { start, end, replacement } of patch.spans) {
+		if (start < cursor || end < start || end > bytes.length) throw new Error("Invalid anchor span");
+		chunks.push(bytes.subarray(cursor, start), Buffer.from(replacement));
+		cursor = end;
+	}
+	chunks.push(bytes.subarray(cursor));
+	const updated = Buffer.concat(chunks);
 	checkBytes(updated);
 	if (bytes.equals(updated)) throw new Error("No changes");
 	signal.throwIfAborted();

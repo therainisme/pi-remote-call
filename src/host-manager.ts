@@ -1,7 +1,8 @@
 import { assertKnownHost, type RemoteCallConfig } from "./config.ts";
-import { asRemoteCallError } from "./errors.ts";
+import { asRemoteCallError, RemoteCallError } from "./errors.ts";
 import { SshConnection } from "./transport.ts";
 
+import { Slots } from "./slots.ts";
 import { waitFor } from "./deadline.ts";
 import type { ConnectionDiagnosticObserver } from "./diagnostics.ts";
 interface HostEntry {
@@ -10,12 +11,35 @@ interface HostEntry {
 	controller: AbortController;
 	users: number;
 	idle?: NodeJS.Timeout;
+	lastUsed: number;
+	heat: number;
+	probe?: Promise<boolean>;
 }
 
 export class HostManager {
 	private readonly entries = new Map<string, HostEntry>();
 
-	constructor(readonly config: RemoteCallConfig, private readonly idleMs = 300_000) {}
+	private readonly slots = new Map<string, Slots>();
+	private readonly lifetime = new AbortController();
+	constructor(readonly config: RemoteCallConfig, private readonly idleMs?: number) {}
+
+	private admit<T>(host: string, signal: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>) {
+		assertKnownHost(this.config, host);
+		const life = this.lifetime.signal;
+		const combined = signal ? AbortSignal.any([life, signal]) : life;
+		let slots = this.slots.get(host);
+		if (!slots) {
+			slots = new Slots(this.config.maxConcurrentPerHost ?? 6);
+			this.slots.set(host, slots);
+		}
+		return slots.run(combined, () => run(combined));
+	}
+
+	// Old managers reject future calls, even through stale tool handles.
+	retire() {
+		this.lifetime.abort(new RemoteCallError("E_CLOSED", "Configuration retired"));
+		this.closeAll();
+	}
 
 	list(): Array<{ host: string; connected: boolean; home?: string; hostname?: string; user?: string; platform?: string; fileMode?: "python" | "sftp"; pythonVersion?: string; helperCache?: "hit" | "installed" | "inline"; helperCacheError?: string }> {
 		return this.config.hosts.map((host) => {
@@ -40,7 +64,7 @@ export class HostManager {
 	}
 
 	private open(host: string): HostEntry {
-		const entry: HostEntry = { users: 0, controller: new AbortController() };
+		const entry: HostEntry = { users: 0, controller: new AbortController(), lastUsed: Date.now(), heat: 0 };
 		this.entries.set(host, entry);
 		const remove = () => {
 			clearTimeout(entry.idle);
@@ -63,9 +87,38 @@ export class HostManager {
 	}
 
 	async use<T>(host: string, signal: AbortSignal | undefined, run: (connection: SshConnection) => Promise<T>): Promise<T> {
-		assertKnownHost(this.config, host);
-		signal?.throwIfAborted();
+		return this.admit(host, signal, async active => {
+			const cached = this.entries.get(host);
+			// Only replace a transport before handing it to the operation. Never
+			// catch and retry a failed callback: the server may have committed it.
+			if (cached?.connection && !cached.connection.isOpen) this.close(host);
+			else if (cached?.connection && !cached.users && Date.now() - cached.lastUsed >= 30_000) {
+				clearTimeout(cached.idle);
+				const entry = cached;
+				entry.probe ??= waitFor(cached.connection.checkAlive(), AbortSignal.timeout(4000))
+					.then(() => true, () => false).then(ok => {
+						entry.probe = undefined;
+						if (this.entries.get(host) === entry && !entry.users) {
+							if (ok) this.schedule(host, entry);
+							else this.close(host);
+						}
+						return ok;
+					});
+				await waitFor(entry.probe, active);
+			}
+			active.throwIfAborted();
+			return this.borrow(host, active, run);
+		});
+	}
+
+	private schedule(host: string, entry: HostEntry) {
+		const seconds = this.config.idleTimeoutSeconds ?? Math.min(900, 300 + 60 * entry.heat);
+		entry.idle = setTimeout(() => this.close(host), this.idleMs ?? seconds * 1000).unref();
+	}
+
+	private async borrow<T>(host: string, signal: AbortSignal, run: (connection: SshConnection) => Promise<T>) {
 		const entry = this.entries.get(host) ?? this.open(host);
+		if (entry.connection) entry.heat = Date.now() - entry.lastUsed < 60_000 ? Math.min(10, entry.heat + 1) : 0;
 		clearTimeout(entry.idle);
 		entry.users++;
 		try {
@@ -76,20 +129,23 @@ export class HostManager {
 			entry.users--;
 			if (!entry.users && this.entries.get(host) === entry) {
 				if (entry.pending) this.close(host);
-				else entry.idle = setTimeout(() => this.close(host), this.idleMs).unref();
+				else {
+					entry.lastUsed = Date.now();
+					this.schedule(host, entry);
+				}
 			}
 		}
 	}
 
 	// Never reuse a pooled or in-flight connection for a live diagnostic.
 	async diagnose(host: string, observer: ConnectionDiagnosticObserver, signal?: AbortSignal) {
-		assertKnownHost(this.config, host);
-		signal?.throwIfAborted();
-		const pending = SshConnection.connect(host, observer, signal).then(connection => {
-			connection.close();
-			return connection.facts;
+		return this.admit(host, signal, active => {
+			const pending = SshConnection.connect(host, observer, active).then(connection => {
+				connection.close();
+				return connection.facts;
+			});
+			return waitFor(pending, active);
 		});
-		return waitFor(pending, signal);
 	}
 
 	close(host: string): boolean {

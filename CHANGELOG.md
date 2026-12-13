@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.6.0 - Unreleased
+## 0.7.0 - 2026-12-13
+
+- Return fresh anchors from confirmed replacements and support atomic same-file edits[] batches without adding tools.
+- Compact tool schemas, add per-host terminal headers, and automatically page large Python reads. Use fast:false to require exact line counts.
+- Bound per-host concurrency, include connection and queue time in Bash deadlines, adapt idle eviction and probe idle connections before reuse. Never replay dispatched operations.
+- Add /remote-call reload, macOS SSH targets with Python metadata preservation, and a real loopback SSH benchmark.
+
+## 0.6.0 - 2026-12-13
 
 - Add opt-in Hashline reads and `remote_replace`. Keep remote_edit compatible. Vendor selected MIT components from pi-hashline-edit-pro 7.2.0.
 - Add reverse tails, bounded long-line scans, per-hop SSH compression and small Python requests over stdin.

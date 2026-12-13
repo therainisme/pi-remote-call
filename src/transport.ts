@@ -308,7 +308,9 @@ export class SshConnection {
 		readonly parentClients: Client[] = [],
 	) {
 		this.facts = facts;
-		client.on("error", () => undefined);
+		client.on("error", () => this.close());
+		sftp.on("error", () => this.close());
+		sftp.once("close", () => this.close());
 		client.once("close", () => {
 			this.closed = true;
 			closeClients(parentClients);
@@ -341,6 +343,10 @@ export class SshConnection {
 			closeClients(parents);
 			throw asRemoteCallError(error, "E_CONNECT", `SSH connected to ${config.alias}, but SFTP/Bash initialization failed`);
 		}
+	}
+
+	async checkAlive(): Promise<void> {
+		await sftpRealpath(this.sftp, ".");
 	}
 
 	get isOpen(): boolean {

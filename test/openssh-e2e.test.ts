@@ -6,6 +6,7 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
+import { benchmarkSSH } from "./ssh-benchmark.ts";
 import { SshConnection } from "../src/transport.ts";
 import type { EffectiveSshConfig } from "../src/ssh-config.ts";
 import { pythonHelperCachePath } from "../src/remote-helper.ts";
@@ -13,7 +14,7 @@ import { shellQuote } from "../src/remote-path.ts";
 import { ConnectionDiagnosticLog } from "../src/diagnostics.ts";
 
 const execFileAsync = promisify(execFile);
-const enabled = process.env.PI_REMOTE_CALL_E2E === "1" && process.platform === "linux";
+const enabled = process.env.PI_REMOTE_CALL_E2E === "1" && ["linux", "darwin"].includes(process.platform);
 const sshd = process.env.PI_REMOTE_CALL_SSHD ?? "/usr/sbin/sshd";
 
 async function freePort(): Promise<number> {
@@ -203,12 +204,18 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 		return secondJumpConfig;
 	};
 
+	if (process.env.PI_REMOTE_BENCH === "1") {
+		await benchmarkSSH(targetConfig(), root);
+		return;
+	}
+
 	await t.test("direct SSH preserves output, exit status, and Python file operations", async () => {
 		const diagnostics = new ConnectionDiagnosticLog();
 		const connection = await SshConnection.connectResolved(targetConfig(), undefined, diagnostics.observe);
 		try {
 			connection.facts.home = root;
 			await exerciseBash(connection, "target-e2e");
+			assert.equal(connection.facts.platform, process.platform === "darwin" ? "Darwin" : "Linux");
 			const remotePath = join(root, "remote-file.txt");
 			await connection.runPythonFileOperation({ operation: "write", path: remotePath, content: "alpha\nbeta\n" });
 			const result = await connection.runPythonFileOperation({ operation: "read", path: remotePath, offset: 2, limit: 1 }) as { content: string };
@@ -219,6 +226,20 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 		} finally {
 			connection.close();
 		}
+	});
+
+	if (process.platform === "darwin") await t.test("Darwin Python writes preserve xattrs and permissions", async () => {
+		const connection = await SshConnection.connectResolved(targetConfig());
+		try {
+			connection.facts.home = root;
+			const path = join(root, "mac-meta");
+			await writeFile(path, "old", { mode: 0o640 });
+			await execFileAsync("/usr/bin/xattr", ["-w", "org.pi.test", "preserved", path]);
+			await connection.runPythonFileOperation({ operation: "write", path, content: "new" });
+			assert.equal((await execFileAsync("/usr/bin/xattr", ["-p", "org.pi.test", path])).stdout.trim(), "preserved");
+			assert.equal((await lstat(path)).mode & 0o777, 0o640);
+			assert.equal(await readFile(path, "utf8"), "new");
+		} finally { connection.close(); }
 	});
 
 	await t.test("SSH compression, streamed requests and file fallback preserve bytes", async () => {
@@ -316,7 +337,7 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 		}
 	});
 
-	await t.test("SSH loss on either side of atomic rename reports an unknown write outcome", { timeout: 30000 }, async () => {
+	await t.test("SSH loss on either side of atomic rename reports an unknown write outcome", { timeout: 30000, skip: process.platform !== "linux" }, async () => {
 		for (const mode of ["before", "after"] as const) {
 			const port = await freePort();
 			processes.push(await startSshd(root, `disconnect-${mode}`, port, targetHostKey, authorizedKeys));

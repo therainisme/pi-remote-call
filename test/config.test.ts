@@ -30,3 +30,11 @@ test("assertKnownHost rejects aliases outside the allowlist", () => {
 	assert.doesNotThrow(() => assertKnownHost(config, "alpha"));
 	assert.throws(() => assertKnownHost(config, "other"), /E_UNKNOWN_HOST|Unknown SSH alias/);
 });
+
+test("pool settings are bounded positive integers", () => {
+	const config = {version: 1, hosts: ["alpha"], maxConcurrentPerHost: 3, idleTimeoutSeconds: 90};
+	assert.deepEqual(parseConfig(JSON.stringify(config)), config);
+	for (const [key, value] of [["maxConcurrentPerHost",65],["maxConcurrentPerHost",0],["idleTimeoutSeconds",86401],["idleTimeoutSeconds",1.1]] as const) {
+		assert.throws(() => parseConfig(JSON.stringify({...config, [key]:value})), {code:"E_CONFIG"});
+	}
+});
