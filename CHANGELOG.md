@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 - 2026-12-13
+
+- Publish to npm only on new stable version tags matching the package and lockfile. Run checks and a packaged Pi smoke test first.
+- Report token rotation timing and troubleshooting guidance if npm publishing fails.
+
 ## 0.5.0 - 2026-12-12
 
 - Reject invalid UTF-8 and edit inputs over 8 MiB. SFTP checks for symlinks, metadata and content changes before replacement. Both modes use per-target locks.

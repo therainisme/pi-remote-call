@@ -1,0 +1,70 @@
+name: Publish to npm
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish-pi-remote-call
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Update this UTC timestamp when rotating the repository secret.
+      TOKEN_CONFIGURED_AT: '2026-12-13T02:29:46Z'
+      TOKEN_LIFETIME_DAYS: '90'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Verify package identity and release tag
+        run: |
+          node <<'NODE'
+          const { name, version } = require('./package.json');
+          if (name !== 'pi-remote-call' || 'v' + version !== process.env.GITHUB_REF_NAME ||
+              version !== require('./package-lock.json').version) {
+            throw new Error('Release tag must match pi-remote-call package.json and lockfile versions');
+          }
+          NODE
+      - run: npm ci
+      - run: npm run check
+      - run: npm run smoke
+      - run: npm pack --ignore-scripts
+      - name: Publish tested version
+        id: publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
+            echo '::error::Missing repository Actions secret NPM_TOKEN.'
+            exit 1
+          fi
+          npm publish "pi-remote-call-${GITHUB_REF_NAME#v}.tgz" --ignore-scripts --access public --registry=https://registry.npmjs.org
+      - name: Report failure without exposing credentials
+        if: failure()
+        env:
+          PUBLISH_RESULT: ${{ steps.publish.outcome }}
+        run: |
+          if [[ "$PUBLISH_RESULT" != failure ]]; then
+            echo '::error::Release checks failed before npm publish. See the first failing step.'
+            exit 0
+          fi
+          started=$(date -u -d "$TOKEN_CONFIGURED_AT" +%s)
+          expires=$((started + TOKEN_LIFETIME_DAYS * 86400))
+          expiry=$(date -u -d "@$expires" +%FT%TZ)
+          echo "::error::npm publish failed. NPM_TOKEN configured $TOKEN_CONFIGURED_AT; estimated expiry $expiry ($TOKEN_LIFETIME_DAYS days). npm controls actual expiry."
+          if (( $(date -u +%s) >= expires )); then
+            echo '::warning::Estimated lifetime reached. Rotate NPM_TOKEN and update TOKEN_CONFIGURED_AT.'
+          fi
+          echo 'Check the npm error above, token validity, package write scope, publishing 2FA policy and whether this version already exists.'
