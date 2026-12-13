@@ -6,6 +6,7 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
+import { transfer, transferTree } from "../src/transfer.ts";
 import { benchmarkSSH } from "./ssh-benchmark.ts";
 import { SshConnection } from "../src/transport.ts";
 import type { EffectiveSshConfig } from "../src/ssh-config.ts";
@@ -242,6 +243,34 @@ test("OpenSSH direct, jump, proxy-command, files, and CA diagnostics", { skip: !
 		} finally { connection.close(); }
 	});
 
+	await t.test("large Bash frames and binary push/pull, including existing destination refusal", async () => {
+		const conn = await SshConnection.connectResolved(targetConfig());
+		try {
+			let output = "";
+			const result = await conn.exec("#" + "猫".repeat(60000) + "\nprintf ok", root, {timeout:15,onData:b=>{output+=b.toString();}});
+			assert.equal(result.exitCode,0);
+			assert.equal(output,"ok");
+			const src = join(root,"binary-source"), dst = join(root,"binary-remote"), copy = join(root,"binary-local");
+			const data = Buffer.alloc(300000,0xff); data[0]=0;
+			await writeFile(src,data);
+			const run = (push:boolean, local:string) => transfer(conn.sftp,push,local,dst,()=>{},AbortSignal.timeout(15000));
+			assert.equal(await run(true,src),data.length);
+			assert.equal(await run(false,copy),data.length);
+			assert.deepEqual(await readFile(copy),data);
+			await writeFile(src,"changed");
+			await assert.rejects(run(true,src));
+			await assert.rejects(run(false,copy));
+			assert.deepEqual(await readFile(dst),data);
+			const from=join(root,"tree-in"), remote=join(root,"tree-remote"), to=join(root,"tree-out");
+			await mkdir(join(from,"sub"),{recursive:true});
+			await writeFile(join(from,"sub","item"),data);
+			const signal=AbortSignal.timeout(15000);
+			await transferTree(conn.sftp,true,from,remote,()=>{},signal);
+			await transferTree(conn.sftp,false,to,remote,()=>{},signal);
+			assert.deepEqual(await readFile(join(to,"sub","item")),data);
+			await assert.rejects(transferTree(conn.sftp,false,to,remote,()=>{},signal));
+		} finally { conn.close(); }
+	});
 	await t.test("SSH compression, streamed requests and file fallback preserve bytes", async () => {
 		const connection = await SshConnection.connectResolved(targetConfig({ compression: true }));
 		try {

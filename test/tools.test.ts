@@ -33,7 +33,7 @@ test("remote_hosts list does not open a connection", async () => {
 	} as unknown as HostManager;
 	registerRemoteTools(pi, manager);
 	const result = await registered.get("remote_hosts").execute("call", { action: "list" });
-	assert.match(result.content[0].text, /"connected": false/);
+	assert.match(result.content[0].text, /alpha disconnected/);
 });
 
 test("remote_hosts diagnose returns the failed stage and a sanitized error", async () => {
@@ -81,7 +81,7 @@ test("six compact schemas and stable sanitized TUI headers", () => {
 	registerRemoteTools({ registerTool: (tool: any) => tools.push(tool) } as unknown as ExtensionAPI,
 		{ config: {hosts:["alpha","beta"]} } as unknown as HostManager);
 	const bytes = tools.reduce((n, {name, description, parameters}) => n + Buffer.byteLength(JSON.stringify({ name, description, parameters })), 0);
-	assert(bytes < 3900, "schema budget: " + bytes);
+	assert(bytes < 4600, "schema budget: " + bytes);
 	const theme = { fg: (name: string, v: string) => name + ":" + v, bold: String };
 	for (const tool of tools) {
 		const render = () => tool.renderCall({ host: "alpha", path: "a\nb", content: "sensitive" }, theme, {durationMs: 42}).render(120).join("");

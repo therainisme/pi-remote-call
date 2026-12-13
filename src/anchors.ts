@@ -14,7 +14,7 @@ export interface Page { hash: string; start: number; raw: string; more: boolean;
 interface Span { start: number; end: number; replacement: string }
 export interface Patch { hash: string; spans: Span[] }
 export type Change = { remove_from: string; remove_to: string; text: string };
-interface Row { id: string; line: number; start: number; value: string; ending: string; previousEnding: string }
+interface Row { page: number; id: string; line: number; start: number; value: string; ending: string; previousEnding: string }
 interface FileState { host: string; path: string; session: string; hash: string; rows: Map<number, Row> }
 const PAGE_BYTES = 32768;
 const MAX_ROWS = 16000;
@@ -50,6 +50,43 @@ export class AnchorStore {
 	private readonly owners = new Map<string, { file: FileState; row: Row }>();
 	private cursor = randomInt(ANCHOR_COUNT);
 	private issued = 0;
+	private serial = 0;
+	private readonly pages = new Map<number, Set<string>>();
+	private touch(row: Row, page: number) {
+		const old = this.pages.get(row.page);
+		old?.delete(row.id);
+		if (!old?.size) this.pages.delete(row.page);
+		row.page = page;
+		if (!this.pages.has(page)) this.pages.set(page, new Set());
+		this.pages.get(page)!.add(row.id);
+	}
+	private forget(row: Row) {
+		this.owners.delete(row.id);
+		const group = this.pages.get(row.page);
+		group?.delete(row.id);
+		if (!group?.size) this.pages.delete(row.page);
+		this.bytes -= Buffer.byteLength(row.value);
+	}
+	private trim() {
+		while (this.owners.size > MAX_ROWS || this.bytes > MAX_CACHE_BYTES) {
+			const group = this.pages.values().next().value!;
+			for (const id of group) {
+				const { file, row } = this.owners.get(id)!;
+				file.rows.delete(row.line);
+				this.forget(row);
+				if (!file.rows.size) this.files.delete(JSON.stringify([file.session, file.host, file.path]));
+			}
+		}
+	}
+	position(session: string, host: string, path: string, id: string) {
+		const ref = this.owners.get(id);
+		if (!ref || ref.file.host !== host || ref.file.session !== session || ref.file.path !== path) throw stale();
+		return { line: ref.row.line, hash: ref.file.hash };
+	}
+	removeFile(session:string,host:string,path:string) { this.drop(JSON.stringify([session,host,path])); }
+	removeHost(host: string) {
+		for (const [key, file] of this.files) if (file.host === host) this.drop(key);
+	}
 	private bytes = 0;
 
 	private mint() {
@@ -63,8 +100,7 @@ export class AnchorStore {
 		const file = this.files.get(key);
 		if (!file) return;
 		for (const row of file.rows.values()) {
-			this.owners.delete(row.id);
-			this.bytes -= Buffer.byteLength(row.value);
+			this.forget(row);
 		}
 		this.files.delete(key);
 	}
@@ -82,26 +118,24 @@ export class AnchorStore {
 		this.files.set(key, file);
 		let start = page.start, previousEnding = page.previousEnding;
 		const lines = splitLines(page.raw);
+		const pageId = ++this.serial;
 		const rows = lines.map((line, index) => {
 			const ending = line.endsWith("\r") ? "\r\n" : index < lines.length - 1 || page.raw.endsWith("\n") ? "\n" : "";
 			const value = line.replace(/\r$/, "");
 			const number = offset + index;
 			let row = file.rows.get(number);
 			if (!row) {
-				row = { id: this.mint(), line: number, start, value, ending, previousEnding };
+				row = { page: pageId, id: this.mint(), line: number, start, value, ending, previousEnding };
 				file.rows.set(number, row);
 				this.owners.set(row.id, { file, row });
 				this.bytes += Buffer.byteLength(value);
 			}
+			this.touch(row, pageId);
 			previousEnding = ending;
 			start += Buffer.byteLength(value + ending);
 			return fmtRow(row.id, value);
 		});
-		while (this.owners.size > MAX_ROWS || this.bytes > MAX_CACHE_BYTES) {
-			const oldest = this.files.keys().next().value!;
-			this.drop(oldest);
-			if (oldest === key) return this.serve(session, host, path, offset, page);
-		}
+		this.trim();
 		return rows.join("\n") + (page.more ? "\n\n[Continue with anchors:true, offset=" + (offset + rows.length) + "]" : "");
 	}
 
@@ -129,7 +163,7 @@ export class AnchorStore {
 			last.ending || (/[\r\n]$/.test(change.text) ? newline : ""))).join("");
 		if (replacement.includes("\0") || Buffer.byteLength(replacement) > MAX_EDIT_BYTES) throw new Error("Invalid replacement");
 		if (replacement === rows.map(r => r.value + r.ending).join("")) throw new Error("No changes");
-		return { file, first, last, start, end, replacement };
+		return { file, first, last, start, end, replacement, old: rows.map(r => r.value + r.ending).join("") };
 	}
 
 	async plan(session: string, host: string, change: Change | Change[], signal?: AbortSignal) {
@@ -155,29 +189,44 @@ export class AnchorStore {
 				prev.end = range.end;
 				prev.last = range.last;
 				prev.replacement += range.replacement;
+				prev.old += range.old;
 			} else groups.push(range);
 		}
 		const tail = groups.at(-1)!;
 		if (!tail.last.ending && !ranges.at(-1)!.replacement) {
 			if (tail.replacement) tail.replacement = tail.replacement.replace(/\r?\n$/, "");
-			else tail.start -= tail.first.previousEnding.length;
+			else {
+				tail.start -= tail.first.previousEnding.length;
+				tail.old = tail.first.previousEnding + tail.old;
+			}
 		}
 		const patch: Patch = { hash: file.hash, spans: groups.map(({ start, end, replacement }) => ({ start, end, replacement })) };
 		const key = JSON.stringify([session, host, file.path]);
+		const inverse = (hash: string): Patch => {
+			let shift = 0;
+			return { hash, spans: groups.map(g => {
+				const start = g.start + shift, end = start + Buffer.byteLength(g.replacement);
+				shift += end - start - (g.end - g.start);
+				return { start, end, replacement: g.old };
+			}) };
+		};
 		const commit = (hash: string) => {
 			if (this.files.get(key) !== file || file.hash !== patch.hash) return "";
 			const originals = [...file.rows.values()].sort((a,b) => a.line - b.line);
 			const kept = new Map<number, Row>();
 			let byteShift = 0, lineShift = 0, index = 0;
 			const preview: Row[] = [];
+			const hunks: { line: number; old: string; rows: Row[]; after: number }[] = [];
 			let limited = false;
 			let budget = 4096;
-			for (const { start, end, first, last, replacement } of groups) {
+			for (const { start, end, first, last, replacement, old } of groups) {
+				const page = ++this.serial;
+				const hunk = { line: first.line + lineShift, rows: [] as Row[], old: start < first.start ? old.slice(first.previousEnding.length) : old, after: 0 };
+				hunks.push(hunk);
 				while (index < originals.length && originals[index].line <= last.line) {
 					const row = originals[index++];
 					if (row.line >= first.line || row.start + Buffer.byteLength(row.value + row.ending) > start) {
-						this.owners.delete(row.id);
-						this.bytes -= Buffer.byteLength(row.value);
+						this.forget(row);
 					} else {
 						row.start += byteShift;
 						row.line += lineShift;
@@ -198,14 +247,17 @@ export class AnchorStore {
 					}
 					const ending = raw.endsWith("\r\n") ? "\r\n" : raw.endsWith("\n") ? "\n" : "";
 					const value = raw.slice(0, raw.length - ending.length);
-					const row = { id: this.mint(), line: line++, start: cursor, value, ending, previousEnding };
+					const row = { page, id: this.mint(), line: line++, start: cursor, value, ending, previousEnding };
 					preview.push(row);
+					hunk.rows.push(row);
+					this.touch(row, page);
 					kept.set(row.line, row);
 					this.owners.set(row.id, { file, row });
 					this.bytes += Buffer.byteLength(value);
 					cursor += Buffer.byteLength(raw);
 					previousEnding = ending;
 				}
+				hunk.after = hunk.line + (replacement.match(/\n/g)?.length ?? 0) + Number(!!replacement && !replacement.endsWith("\n"));
 				const next = originals[index];
 				if (next?.start === end) next.previousEnding = replacement ? (replacement.endsWith("\r\n") ? "\r\n" : "\n") : previous;
 				byteShift += size - (end - start);
@@ -218,13 +270,29 @@ export class AnchorStore {
 			}
 			file.hash = hash;
 			file.rows = kept;
-			while (this.owners.size > MAX_ROWS || this.bytes > MAX_CACHE_BYTES) this.drop(this.files.keys().next().value!);
-			if (!this.files.has(key)) return "";
-			const output = preview.map(r => fmtRow(r.id, r.value));
+			this.trim();
+			if (!kept.size) this.files.delete(key);
+			const output: string[] = [];
+			let extra = 4096;
+			for (const h of hunks) {
+				output.push("@@ Line " + h.line + " @@");
+				const context = (n: number) => {
+					const r = kept.get(n);
+					if (!r || preview.includes(r)) return;
+					const size = Buffer.byteLength(r.value) + 10;
+					if (extra >= size) { output.push(" " + fmtRow(r.id, r.value)); extra -= size; }
+				};
+				context(h.line - 2); context(h.line - 1);
+				const removed = h.old.replace(/\r?\n$/, "").replace(/\r?\n/g, "\n-");
+				if (Buffer.byteLength(removed) <= extra) { output.push("-" + removed); extra -= Buffer.byteLength(removed); }
+				else output.push("-[removed text omitted]");
+				for (const row of h.rows) output.push("+" + fmtRow(row.id, row.value));
+				context(h.after); context(h.after + 1);
+			}
 			if (limited) output.push("[Preview limited; re-read with anchors:true for more.]");
 			return output.join("\n");
 		};
-		return { path: file.path, patch, offset: first.line, commit };
+		return { path: file.path, patch, offset: first.line, commit, inverse };
 	}
 }
 

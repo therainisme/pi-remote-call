@@ -165,7 +165,7 @@ test("one atomic SFTP batch returns reusable fresh anchors in file order", async
 	assert.equal(writes, 1);
 	assert.equal(reads, 2);
 	const preview = result.content[0].text;
-	assert.match(preview, /[a-z]{5}│one\n[a-z]{5}│extra\n[a-z]{5}│字/);
+	assert.match(preview, /@@ Line 1 @@[^]*│one\n\+[a-z]{5}│extra[^]*@@ Line 4 @@[^]*│字/);
 	const fresh = preview.match(/([a-z]{5})│字/)[1];
 	await assert.rejects(call(change(c, "old")), /STALE/);
 	await call({ edits: [change(d,""), change(fresh,"new"), change(b,"B")] });

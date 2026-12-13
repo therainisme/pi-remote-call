@@ -314,7 +314,46 @@ test("Python rejects a malformed later span before committing any changes", pyth
 		assert.notEqual(invoke({operation:"edit", path, patch:bad}).status, 0);
 		assert.equal(readFileSync(path, "utf8"), initial);
 		const { result } = invoke({operation:"edit", path, patch:plan.patch}).envelope;
-		assert.match(plan.commit(result.hash), /│0\n[a-z]{5}│2/);
+		assert.match(plan.commit(result.hash), /│0[^]*@@ Line 3 @@[^]*│2/);
 		assert.equal(readFileSync(path, "utf8"), "\ufeff0\r\n猫\r\n2");
+	});
+});
+
+test("literal search, exact edit feedback, create-only and inverse patch round trip", pythonOptions, () => {
+	withTempDir(dir=>{
+		const path=join(dir,"search");
+		const original="\ufeff猫\r\nport=42\r\nx\r\nport=9";
+		const write={operation:"write",path,createOnly:true,content:original};
+		assert.equal(invoke(write).status,0);
+		assert.notEqual(invoke({...write,content:"clobber"}).status,0);
+		const read={operation:"read",path,match:"port=",context:0,anchors:true};
+		const page=invoke({...read,limit:1}).envelope.result;
+		assert.equal(page.pages[0].offset,2);
+		assert.equal(page.next,4);
+		assert.equal(invoke({...read,offset:4}).envelope.result.pages[0].raw,"port=9");
+		const edit={operation:"edit",path,feedback:true,returnContext:1,edits:[{oldText:"port=42",newText:"port=12"}]};
+		const {page:result,inverse}=invoke(edit).envelope.result;
+		assert.match(result.raw,/port=12/);
+		assert.equal(invoke({operation:"edit",path,patch:inverse}).status,0);
+		assert.equal(readFileSync(path,"utf8"),original);
+	});
+});
+
+test("log cursor reads only appended UTF-8, detects truncation and replacement", pythonOptions, () => {
+	withTempDir(dir=>{
+		const path=join(dir,"app.log");
+		const read=(log:unknown)=>invoke({operation:"read",path,tail:1,log}).envelope.result;
+		writeFileSync(path,"first\nlast\n");
+		const a=read(null);
+		assert.equal(a.content,"last\n");
+		assert.equal(read(a.cursor).content,"");
+		writeFileSync(path,"猫\n",{flag:"a"});
+		const b=read(a.cursor);
+		assert.equal(b.content,"猫\n");
+		writeFileSync(path,"new");
+		const c=read(b.cursor);
+		assert(c.reset); assert.equal(c.content,"new");
+		invoke({operation:"write",path,content:"new log"});
+		assert(read(c.cursor).reset);
 	});
 });

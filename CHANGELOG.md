@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 - 2026-12-13
+
+- Add literal search, anchor offsets, live grouped diff context, optional exact-edit feedback and guarded single-step undo. Bind references to verified SSH identity and evict by page.
+- Add incremental log cursors, optional unchanged-output summaries, compact host listings, head/tail Bash output and error guidance. Keep six tools.
+- Use framed stdin for large scripts and helper requests, bound helper responses, protect writes, support createOnly, and reload only affected aliases.
+- Add confirmed binary push/pull slash commands, latency simulation, CI benchmark summaries, weekly vendor comparison and randomized lifecycle/anchor tests.
 ## 0.7.0 - 2026-12-13
 
 - Return fresh anchors from confirmed replacements and support atomic same-file edits[] batches without adding tools.

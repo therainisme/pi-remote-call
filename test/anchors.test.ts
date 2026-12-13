@@ -77,3 +77,53 @@ test("confirmed changes rebase later served anchors including Unicode offsets", 
 	await f.edit({ remove_from: third, remove_to: third, text: "tail" });
 	assert.equal(f.content(), "長い\r\n猫\r\nnext\r\ntail");
 });
+
+test("seeded disjoint anchor changes match an independent byte model and reverse exactly", async () => {
+	let seed = 13579;
+	const random = (n:number) => (seed = (Math.imul(seed,1664525)+1013904223) >>> 0) % n;
+	const store = new AnchorStore();
+	const signal = new AbortController().signal;
+	let bytes = Buffer.alloc(0);
+	const conn = { facts: {fileMode:"sftp"}, editOperations: () => ({
+		readFile: async () => bytes, writeFile: async (_:string,v:string) => { bytes=Buffer.from(v); },
+	}) } as unknown as SshConnection;
+	for (let i=0;i<2000;i++) {
+		const ending = random(7)<3 ? "\r\n" : "\n", bom = random(7)<3 ? "\ufeff" : "";
+		const suffix = random(7)<3 ? "" : ending;
+		const original = Array.from({length:9},(_,n)=>["猫","🍎","$&","abc",""][random(5)]+n);
+		const build = (rows:string[])=>Buffer.from(bom + rows.join(ending)+suffix);
+		bytes=build(original);
+		const ids=store.serve("s","h","p",1,localPage(bytes,1,20)).split("\n").map(l=>l.slice(0,5));
+		const expected:string[]=[];
+		const edits=[];
+		for (let n=0;n<original.length;n++) {
+			if (n===0 || (n!==4 && random(7)>3)) {
+				const replacement = [[],["新"],["first","last"]][random(3)];
+				edits.push({remove_from:ids[n],remove_to:ids[n],text:replacement.join("\n")});
+				expected.push(...replacement);
+			} else expected.push(original[n]);
+		}
+		const plan=await store.plan("s","h",edits.reverse());
+		const hash=await applyPatch(conn,"p",plan.patch,signal);
+		plan.commit(hash);
+		assert.deepEqual(bytes,build(expected),"seed case "+i);
+		const line = expected.indexOf(original[4])+1;
+		assert.equal(store.position("s","h","p",ids[4]).line,line);
+		const next=await store.plan("s","h",{remove_from:ids[4],remove_to:ids[4],text:"ok"});
+		assert.equal(next.patch.spans[0].start, localPage(bytes,line,1).start);
+		await applyPatch(conn,"p",plan.inverse(hash),signal);
+		assert.deepEqual(bytes,build(original));
+	}
+});
+
+test("recent page survives eviction of a sibling page of the same file", () => {
+	const bytes=Buffer.from("line\n".repeat(18000));
+	const store=new AnchorStore();
+	const read=(offset:number)=>store.serve("s","h","p",offset,localPage(bytes,offset,2000)).slice(0,5);
+	const a=read(1), b=read(2001);
+	for (let i=2;i<8;i++) read(i*2000+1);
+	assert.equal(read(1),a);
+	read(16001);
+	assert.equal(read(1),a);
+	assert.notEqual(read(2001),b);
+});
