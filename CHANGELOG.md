@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 - Unreleased
+## 0.7.0 - 2026-12-13
 
 - Return fresh anchors from confirmed replacements and support atomic same-file edits[] batches without adding tools.
 - Compact tool schemas, add per-host terminal headers, and automatically page large Python reads. Use fast:false to require exact line counts.
