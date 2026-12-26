@@ -49,7 +49,7 @@
   },
   "dependencies": {
     "diff": "8.0.4",
-    "ssh2": "1.17.0",
+    "ssh2": "2.0.0",
     "xxhash-wasm": "1.1.0"
   },
   "peerDependencies": {
